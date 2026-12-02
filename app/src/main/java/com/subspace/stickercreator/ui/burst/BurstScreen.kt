@@ -16,7 +16,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BurstMode
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -38,6 +42,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -56,6 +61,7 @@ fun BurstScreen(onDone: (projectId: String) -> Unit, onBack: () -> Unit, vm: Bur
     val monitor = remember { MotionStabilityMonitor(ctx) }
     val motion by monitor.state.collectAsStateWithLifecycle()
     var rig by remember { mutableStateOf<CameraRig?>(null) }
+    var customDialog by remember { mutableStateOf(false) }
     DisposableEffect(Unit) {
         monitor.start()
         onDispose { monitor.stop() }
@@ -87,14 +93,45 @@ fun BurstScreen(onDone: (projectId: String) -> Unit, onBack: () -> Unit, vm: Bur
                 if (ui.phase == BurstViewModel.Phase.READY) {
                     Row(Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text("Frames", color = Color.White, fontSize = 12.sp)
-                        for (n in listOf(8, 12, 20)) {
+                        val chipColors = FilterChipDefaults.filterChipColors(containerColor = Color.Black.copy(alpha = 0.5f), labelColor = Color.White)
+                        for (n in BurstViewModel.PRESETS) {
                             FilterChip(
                                 selected = ui.count == n, onClick = { vm.setCount(n) },
                                 label = { Text("$n", fontSize = 12.sp) },
-                                colors = FilterChipDefaults.filterChipColors(containerColor = Color.Black.copy(alpha = 0.5f), labelColor = Color.White),
+                                colors = chipColors,
                             )
                         }
+                        val custom = ui.count !in BurstViewModel.PRESETS
+                        FilterChip(
+                            selected = custom, onClick = { customDialog = true },
+                            label = { Text(if (custom) "${ui.count} ✎" else "Custom", fontSize = 12.sp) },
+                            colors = chipColors,
+                        )
                     }
+                }
+                if (customDialog) {
+                    var text by remember { mutableStateOf(ui.count.toString()) }
+                    val value = text.toIntOrNull()
+                    val valid = value != null && value in BurstViewModel.MIN_COUNT..BurstViewModel.MAX_COUNT
+                    AlertDialog(
+                        onDismissRequest = { customDialog = false },
+                        title = { Text("Number of frames") },
+                        text = {
+                            OutlinedTextField(
+                                text, { t -> text = t.filter(Char::isDigit).take(3) },
+                                singleLine = true,
+                                isError = !valid,
+                                supportingText = {
+                                    Text("${BurstViewModel.MIN_COUNT}–${BurstViewModel.MAX_COUNT}. More frames: more detail and less noise, but slower.")
+                                },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(enabled = valid, onClick = { vm.setCount(value!!); customDialog = false }) { Text("OK") }
+                        },
+                        dismissButton = { TextButton(onClick = { customDialog = false }) { Text("Cancel") } },
+                    )
                 }
                 if (ui.phase == BurstViewModel.Phase.FAILED) {
                     Text(ui.message, color = Color(0xFFFF8A80), fontSize = 12.sp, modifier = Modifier.padding(12.dp))

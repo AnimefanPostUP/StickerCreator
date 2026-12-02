@@ -1,5 +1,30 @@
 package com.subspace.stickercreator.ui.editor
 
+import androidx.compose.material.icons.filled.Exposure
+import androidx.compose.material.icons.filled.Contrast
+import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Thermostat
+import androidx.compose.material.icons.filled.Colorize
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.InvertColors
+import androidx.compose.material.icons.filled.Tonality
+import androidx.compose.material.icons.filled.BlurOn
+import androidx.compose.material.icons.filled.ShowChart
+import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Grain
+import androidx.compose.material.icons.filled.BorderOuter
+import androidx.compose.material.icons.filled.FormatColorFill
+import androidx.compose.material.icons.filled.LineWeight
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.RestartAlt
+import com.subspace.stickercreator.ui.common.Tracks
+import com.subspace.stickercreator.ui.common.SectionDivider
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.runtime.key
 import androidx.compose.material.icons.filled.AddCircleOutline
 import androidx.compose.material.icons.filled.RemoveCircleOutline
@@ -7,7 +32,9 @@ import androidx.compose.material.icons.filled.CropFree
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Gesture
 import androidx.compose.material.icons.filled.Polyline
+import androidx.compose.material.icons.filled.BlurLinear
 import androidx.compose.material.icons.filled.Brush
+import androidx.compose.material.icons.filled.Gradient
 import androidx.compose.material.icons.filled.FormatPaint
 import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.CropSquare
@@ -147,8 +174,6 @@ private class ToolState {
     var brush by mutableStateOf(BrushKind.PAINT)
     var radius by mutableFloatStateOf(0.015f)
     var smart by mutableStateOf(true)
-    /** Refine brush: Outline cleanup limited to the stroke. */
-    var refineCleanup by mutableStateOf(false)
     /** In-progress lasso / brush stroke, normalized image coordinates. */
     val stroke: SnapshotStateList<Offset> = mutableStateListOf()
     /** Polygon vertices placed so far, normalized. */
@@ -158,7 +183,6 @@ private class ToolState {
         tool = tool, mode = mode,
         points = points.flatMap { listOf(it.x, it.y) },
         smart = smart, brush = brush, radius = radius,
-        cleanup = tool == SelectTool.BRUSH && brush == BrushKind.REFINE && refineCleanup,
     )
 }
 
@@ -256,35 +280,53 @@ fun EditorScreen(
             Column(
                 // Fixed height: switching tabs never resizes the canvas; longer tabs scroll.
                 Modifier.fillMaxWidth().height(PANEL_HEIGHT).verticalScroll(key(tab) { rememberScrollState() })
-                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 val set: (EditSettings.() -> EditSettings) -> Unit = { f -> vm.updateSettings { it.f() } }
                 val commit = vm::commit
                 when (tab) {
                     SELECT_TAB -> SelectPanel(ui, tools, vm)
                     1 -> {
-                        CompactSlider("Exposure", s.exposure, -2f..2f, DEFAULTS.exposure, { v -> set { copy(exposure = v) } }, commit)
-                        CompactSlider("Contrast", s.contrast, -1f..1f, DEFAULTS.contrast, { v -> set { copy(contrast = v) } }, commit)
-                        CompactSlider("Dark spots", s.shadows, -1f..1f, DEFAULTS.shadows, { v -> set { copy(shadows = v) } }, commit)
-                        CompactSlider("Highlights", s.highlights, -1f..1f, DEFAULTS.highlights, { v -> set { copy(highlights = v) } }, commit)
-                        CompactSlider("Paper white", s.paperFlatten, 0f..1f, DEFAULTS.paperFlatten, { v -> set { copy(paperFlatten = v) } }, commit)
+                        CompactSlider("Exposure", s.exposure, -2f..2f, DEFAULTS.exposure, { v -> set { copy(exposure = v) } }, commit, icon = Icons.Filled.Exposure, track = Tracks.Exposure)
+                        CompactSlider("Contrast", s.contrast, -1f..1f, DEFAULTS.contrast, { v -> set { copy(contrast = v) } }, commit, icon = Icons.Filled.Contrast, track = Tracks.Contrast)
+                        SectionDivider()
+                        CompactSlider("Dark spots", s.shadows, -1f..1f, DEFAULTS.shadows, { v -> set { copy(shadows = v) } }, commit, icon = Icons.Filled.DarkMode, track = Tracks.Shadows)
+                        CompactSlider("Highlights", s.highlights, -1f..1f, DEFAULTS.highlights, { v -> set { copy(highlights = v) } }, commit, icon = Icons.Filled.LightMode, track = Tracks.Highlights)
+                        SectionDivider()
+                        CompactSlider("Paper white", s.paperFlatten, 0f..1f, DEFAULTS.paperFlatten, { v -> set { copy(paperFlatten = v) } }, commit, icon = Icons.Filled.Description, track = Tracks.PaperWhite)
                     }
                     2 -> {
-                        CompactSlider("Temperature", s.temperature, -1f..1f, DEFAULTS.temperature, { v -> set { copy(temperature = v) } }, commit)
-                        CompactSlider("Tint", s.tint, -1f..1f, DEFAULTS.tint, { v -> set { copy(tint = v) } }, commit)
-                        CompactSlider("Hue", s.hue, -180f..180f, DEFAULTS.hue, { v -> set { copy(hue = v) } }, commit, "%.0f°")
-                        CompactSlider("Saturation", s.saturation, -1f..1f, DEFAULTS.saturation, { v -> set { copy(saturation = v) } }, commit)
+                        CompactSlider("Temperature", s.temperature, -1f..1f, DEFAULTS.temperature, { v -> set { copy(temperature = v) } }, commit, icon = Icons.Filled.Thermostat, track = Tracks.Temperature)
+                        CompactSlider("Tint", s.tint, -1f..1f, DEFAULTS.tint, { v -> set { copy(tint = v) } }, commit, icon = Icons.Filled.Colorize, track = Tracks.Tint)
+                        SectionDivider()
+                        CompactSlider("Hue", s.hue, -180f..180f, DEFAULTS.hue, { v -> set { copy(hue = v) } }, commit, "%.0f°", icon = Icons.Filled.Palette, track = Tracks.Hue)
+                        CompactSlider("Saturation", s.saturation, -1f..1f, DEFAULTS.saturation, { v -> set { copy(saturation = v) } }, commit, icon = Icons.Filled.InvertColors, track = Tracks.Saturation)
+                        SectionDivider()
+                        CompactSlider("Smooth colors", s.colorSmooth, 0f..1f, DEFAULTS.colorSmooth, { v -> set { copy(colorSmooth = v) } }, commit, icon = Icons.Filled.BlurLinear, track = Tracks.Smoothing)
+                        CompactSlider(
+                            "Color levels", s.colorLevels.toFloat(), 0f..16f, DEFAULTS.colorLevels.toFloat(),
+                            { v -> val l = v.roundToInt(); set { copy(colorLevels = if (l < 2) 0 else l) } }, commit, "%.0f",
+                            icon = Icons.Filled.Gradient, track = Tracks.Levels,
+                        )
+                        Text(
+                            "Smooth colors flattens paper grain and marker streaks but keeps edges. Color levels " +
+                                "reduces the drawing to that many flat colors (0 = off). Line art and ink overlay are not affected.",
+                            fontSize = 10.sp, lineHeight = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                     3 -> {
-                        CompactSlider("Ink threshold", s.inkThreshold, 0.05f..0.95f, DEFAULTS.inkThreshold, { v -> set { copy(inkThreshold = v) } }, commit)
-                        CompactSlider("Edge softness", s.inkSoftness, 0.005f..0.3f, DEFAULTS.inkSoftness, { v -> set { copy(inkSoftness = v) } }, commit)
-                        CompactSlider("Line smoothing", s.lineSmoothing, 0f..1f, DEFAULTS.lineSmoothing, { v -> set { copy(lineSmoothing = v) } }, commit)
-                        CompactSlider("Ink overlay", s.inkOverlay, 0f..1f, DEFAULTS.inkOverlay, { v -> set { copy(inkOverlay = v) } }, commit)
+                        CompactSlider("Ink threshold", s.inkThreshold, 0.05f..0.95f, DEFAULTS.inkThreshold, { v -> set { copy(inkThreshold = v) } }, commit, icon = Icons.Filled.Tonality, track = Tracks.Threshold)
+                        CompactSlider("Edge softness", s.inkSoftness, 0.005f..0.3f, DEFAULTS.inkSoftness, { v -> set { copy(inkSoftness = v) } }, commit, icon = Icons.Filled.BlurOn, track = Tracks.Softness)
+                        CompactSlider("Line smoothing", s.lineSmoothing, 0f..1f, DEFAULTS.lineSmoothing, { v -> set { copy(lineSmoothing = v) } }, commit, icon = Icons.Filled.ShowChart, track = Tracks.Smoothing)
+                        SectionDivider()
+                        CompactSlider("Ink overlay", s.inkOverlay, 0f..1f, DEFAULTS.inkOverlay, { v -> set { copy(inkOverlay = v) } }, commit, icon = Icons.Filled.Layers, track = Tracks.Overlay)
                         Text(
                             "Ink overlay (Color / High contrast): the smooth line-art ink is multiplied onto the " +
                                 "colors – crisp, dark outlines, colors stay. Uses threshold, softness, smoothing and ink color.",
                             fontSize = 10.sp, lineHeight = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        SectionDivider()
                         CompactToggle("Line art: transparent paper", s.lineArtTransparentPaper) { v ->
                             vm.edit { it.copy(settings = it.settings.copy(lineArtTransparentPaper = v)) }
                         }
@@ -296,20 +338,24 @@ fun EditorScreen(
                                 "sensitivity. Tone / Color / Ink settings never change the mask.",
                             fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        CompactSlider("Paper tolerance", s.paperTolerance, 0f..1f, DEFAULTS.paperTolerance, { v -> set { copy(paperTolerance = v) } }, commit)
-                        CompactSlider("Close gaps", s.gapClose, 0f..1f, DEFAULTS.gapClose, { v -> set { copy(gapClose = v) } }, commit)
-                        CompactSlider("Smooth edge", s.edgeSmooth, 0f..1f, DEFAULTS.edgeSmooth, { v -> set { copy(edgeSmooth = v) } }, commit)
-                        CompactSlider("Remove specks", s.minSpeck, 0f..1f, DEFAULTS.minSpeck, { v -> set { copy(minSpeck = v) } }, commit)
+                        CompactSlider("Paper tolerance", s.paperTolerance, 0f..1f, DEFAULTS.paperTolerance, { v -> set { copy(paperTolerance = v) } }, commit, icon = Icons.Filled.Tune, track = Tracks.Tolerance)
+                        CompactSlider("Close gaps", s.gapClose, 0f..1f, DEFAULTS.gapClose, { v -> set { copy(gapClose = v) } }, commit, icon = Icons.Filled.Link, track = Tracks.Gaps)
+                        SectionDivider()
+                        CompactSlider("Smooth edge", s.edgeSmooth, 0f..1f, DEFAULTS.edgeSmooth, { v -> set { copy(edgeSmooth = v) } }, commit, icon = Icons.Filled.Gesture, track = Tracks.Smoothing)
+                        CompactSlider("Remove specks", s.minSpeck, 0f..1f, DEFAULTS.minSpeck, { v -> set { copy(minSpeck = v) } }, commit, icon = Icons.Filled.Grain, track = Tracks.Specks)
+                        SectionDivider()
                         CompactToggle("Keep enclosed paper (fill holes)", s.fillHoles) { v ->
                             vm.edit { it.copy(settings = it.settings.copy(fillHoles = v)) }
                         }
                     }
                     5 -> {
-                        CompactSlider("Border width", s.borderWidth, 0f..1f, DEFAULTS.borderWidth, { v -> set { copy(borderWidth = v) } }, commit)
-                        CompactSlider("Fill slits", s.borderBridge, 0f..1f, DEFAULTS.borderBridge, { v -> set { copy(borderBridge = v) } }, commit)
+                        CompactSlider("Border width", s.borderWidth, 0f..1f, DEFAULTS.borderWidth, { v -> set { copy(borderWidth = v) } }, commit, icon = Icons.Filled.BorderOuter, track = Tracks.Width)
+                        CompactSlider("Fill slits", s.borderBridge, 0f..1f, DEFAULTS.borderBridge, { v -> set { copy(borderBridge = v) } }, commit, icon = Icons.Filled.FormatColorFill, track = Tracks.Gaps)
+                        SectionDivider()
                         CompactToggle("Fill inside (holes, enclosed gaps)", s.borderFillInside) { v ->
                             vm.edit { it.copy(settings = it.settings.copy(borderFillInside = v)) }
                         }
+                        SectionDivider()
                         ColorRow("Border color", s.borderColorArgb, BORDER_COLORS) { c -> vm.edit { it.copy(settings = it.settings.copy(borderColorArgb = c)) } }
                     }
                     6 -> {
@@ -361,16 +407,16 @@ private fun SelectPanel(ui: EditorViewModel.Ui, tools: ToolState, vm: EditorView
                 tools.polygon.clear()
             }
         }
+        Spacer(Modifier.weight(1f).widthIn(min = 8.dp))
+        ResetSelectionButton(ui.doc.ops.size, vm::clearSelection)
     }
+    SectionDivider()
     when (tools.tool) {
         SelectTool.BRUSH -> {
             Row(Modifier.fillMaxWidth()) {
                 BrushKind.entries.forEach { k -> ToolButton(k.icon, k.label, tools.brush == k) { tools.brush = k } }
             }
-            CompactSlider("Brush size", tools.radius * 100f, 0.3f..8f, 1.5f, { tools.radius = it / 100f }, {}, "%.1f")
-            if (tools.brush == BrushKind.REFINE) {
-                CompactToggle("Cleanup: outline cleanup only where you brush", tools.refineCleanup) { tools.refineCleanup = it }
-            }
+            CompactSlider("Brush size", tools.radius * 100f, 0.3f..8f, 1.5f, { tools.radius = it / 100f }, {}, "%.1f", icon = Icons.Filled.LineWeight, track = Tracks.Width)
         }
         SelectTool.LASSO, SelectTool.POLYGON -> {
             CompactToggle("Smart: keep only the drawing inside", tools.smart) { tools.smart = it }
@@ -399,16 +445,14 @@ private fun SelectPanel(ui: EditorViewModel.Ui, tools: ToolState, vm: EditorView
                 BrushKind.PAINT -> "Paint the selection directly."
                 BrushKind.ELEMENT -> "Brush over lines, dots or strokes to add/remove them whole."
                 BrushKind.PAPER -> "Brush over white areas: enclosed paper is toggled whole, ink stays untouched."
-                BrushKind.REFINE -> if (tools.refineCleanup) {
-                    "Brush over an area: color splats outside the black outline and narrow paper gaps there are removed; the rest stays."
-                } else {
-                    "Fine-tune edges: only paper under the brush changes, pixel by pixel; reaches narrow corners."
-                }
+                BrushKind.REFINE -> "Fine-tune edges: only paper under the brush changes, pixel by pixel; reaches narrow corners."
+                BrushKind.CLEANUP -> "Brush along the outline: color splats and paper gaps outside the black outline are removed there. Only removes; mode is ignored."
             }
         },
         fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(vertical = 2.dp),
     )
+    SectionDivider()
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedButton(
             onClick = { vm.addOp(SelectionOp(SelectTool.CLEANUP, SelectMode.ADD, emptyList())) },
@@ -424,11 +468,9 @@ private fun SelectPanel(ui: EditorViewModel.Ui, tools: ToolState, vm: EditorView
         )
     }
     LastStepPanel(ui, vm)
-    CompactToggle("Show removed area in red", ui.maskView, vm::setMaskView)
+    SectionDivider()
+    CompactToggle("Show removed area in red", ui.maskView, onChange = vm::setMaskView)
     CompactToggle("Start from automatic cutout", s.cutout) { v -> vm.edit { it.copy(settings = it.settings.copy(cutout = v)) } }
-    TextButton(onClick = vm::clearSelection, enabled = ui.doc.ops.isNotEmpty(), modifier = Modifier.height(34.dp)) {
-        Text("Reset selection edits (${ui.doc.ops.size})", fontSize = 12.sp)
-    }
 }
 
 /**
@@ -441,7 +483,7 @@ private fun LastStepPanel(ui: EditorViewModel.Ui, vm: EditorViewModel) {
     if (!last.isAdjustable) return
     val s = ui.doc.settings
     val name = when (last.tool) {
-        SelectTool.BRUSH -> "Brush · ${last.brush.label}" + if (last.cleanup) " cleanup" else ""
+        SelectTool.BRUSH -> "Brush · " + if (last.isCleanupBrush) BrushKind.CLEANUP.label else last.brush.label
         else -> last.tool.label
     }
     Surface(
@@ -454,6 +496,7 @@ private fun LastStepPanel(ui: EditorViewModel.Ui, vm: EditorViewModel) {
             val defSens = 1f - s.paperTolerance
             CompactSlider(
                 "Sensitivity", 1f - last.effectiveTolerance(s.paperTolerance), 0f..1f, defSens,
+                icon = Icons.Filled.Visibility, track = Tracks.Tolerance,
                 onChange = { v ->
                     vm.adjustLastOp { it.copy(tolerance = if (abs(v - defSens) < 1e-3f) null else 1f - v) }
                 },
@@ -462,6 +505,7 @@ private fun LastStepPanel(ui: EditorViewModel.Ui, vm: EditorViewModel) {
             val defGap = last.copy(gapClose = null).effectiveGapClose(s.gapClose)
             CompactSlider(
                 "Close gaps", last.effectiveGapClose(s.gapClose), 0f..1f, defGap,
+                icon = Icons.Filled.Link, track = Tracks.Gaps,
                 onChange = { v ->
                     vm.adjustLastOp { it.copy(gapClose = if (abs(v - defGap) < 1e-3f) null else v) }
                 },
@@ -651,13 +695,29 @@ private fun ChipRow(content: @Composable () -> Unit) {
     ) { content() }
 }
 
+/** Red "reset selection edits" button (circling arrow), shows how many edits there are. */
+@Composable
+private fun ResetSelectionButton(count: Int, onClick: () -> Unit) {
+    val red = Color(0xFFD32F2F)
+    val enabled = count > 0
+    Column(
+        Modifier.width(52.dp).clip(RoundedCornerShape(10.dp))
+            .background(if (enabled) red.copy(alpha = 0.12f) else Color.Transparent)
+            .clickable(enabled = enabled, onClick = onClick).padding(vertical = 3.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Icon(Icons.Filled.RestartAlt, "Reset selection edits", Modifier.size(22.dp), tint = if (enabled) red else red.copy(alpha = 0.35f))
+        Text(if (enabled) "Reset ($count)" else "Reset", fontSize = 9.sp, lineHeight = 10.sp, maxLines = 1, color = if (enabled) red else red.copy(alpha = 0.35f))
+    }
+}
+
 /** Compact tool button: icon with a tiny caption, highlighted when selected. */
 @Composable
 private fun ToolButton(icon: ImageVector, label: String, selected: Boolean, tint: Color? = null, onClick: () -> Unit) {
     val bg = if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent
     val fg = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
     Column(
-        Modifier.width(48.dp).clip(RoundedCornerShape(10.dp)).background(bg).clickable(onClick = onClick).padding(vertical = 3.dp),
+        Modifier.width(44.dp).clip(RoundedCornerShape(10.dp)).background(bg).clickable(onClick = onClick).padding(vertical = 3.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Icon(icon, label, Modifier.size(22.dp), tint = if (selected && tint != null) tint else fg)
@@ -694,6 +754,7 @@ private val BrushKind.icon: ImageVector
         BrushKind.ELEMENT -> Icons.Filled.Category
         BrushKind.PAPER -> Icons.Filled.CropSquare
         BrushKind.REFINE -> Icons.Filled.AutoFixNormal
+        BrushKind.CLEANUP -> Icons.Filled.CleaningServices
     }
 
 @Composable

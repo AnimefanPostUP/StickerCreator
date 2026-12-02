@@ -1,5 +1,7 @@
 package com.subspace.stickercreator.ui.common
 
+import androidx.compose.foundation.systemGestureExclusion
+import androidx.compose.ui.graphics.StrokeCap
 import android.graphics.Bitmap
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -110,11 +112,11 @@ fun CropPane(
         )
         var size by remember { mutableStateOf(IntSize.Zero) }
         val density = LocalDensity.current.density
-        val handlePx = 28f * density
+        val handlePx = 40f * density
         val minSize = 0.04f
         val imgRect = fitRect(size, shown.width, shown.height).let {
             // leave room for the handles at the image edges
-            val pad = 16f * density
+            val pad = 30f * density
             if (it.width <= 0f) return@let it
             val s = minOf((size.width - 2 * pad) / it.width, (size.height - 2 * pad) / it.height, 1f)
             Rect(
@@ -126,6 +128,7 @@ fun CropPane(
         val currentCrop by rememberUpdatedState(crop)
         Box(
             Modifier.weight(1f).fillMaxWidth().clipToBounds().onSizeChanged { size = it }
+                .cropGestureExclusion(imgRect, crop, density)
                 .pointerInput(Unit) {
                     var grab = Grab.NONE
                     detectDragGestures(
@@ -197,13 +200,27 @@ fun CropPane(
                     drawLine(Color.White.copy(alpha = 0.35f), Offset(x, c.top), Offset(x, c.bottom), 1f)
                     drawLine(Color.White.copy(alpha = 0.35f), Offset(c.left, y), Offset(c.right, y), 1f)
                 }
-                val hl = 18f * density; val sw = 4f * density
+                val hl = 28f * density; val sw = 6f * density
+                val shadow = Color.Black.copy(alpha = 0.45f)
                 for ((p, sx, sy) in listOf(
                     Triple(c.topLeft, 1f, 1f), Triple(c.topRight, -1f, 1f),
                     Triple(c.bottomLeft, 1f, -1f), Triple(c.bottomRight, -1f, -1f),
                 )) {
-                    drawLine(Color.White, p, Offset(p.x + sx * hl, p.y), sw)
-                    drawLine(Color.White, p, Offset(p.x, p.y + sy * hl), sw)
+                    drawLine(shadow, p, Offset(p.x + sx * hl, p.y), sw + 3f * density, StrokeCap.Round)
+                    drawLine(shadow, p, Offset(p.x, p.y + sy * hl), sw + 3f * density, StrokeCap.Round)
+                    drawLine(Color.White, p, Offset(p.x + sx * hl, p.y), sw, StrokeCap.Round)
+                    drawLine(Color.White, p, Offset(p.x, p.y + sy * hl), sw, StrokeCap.Round)
+                }
+                // mid-edge grips
+                val ml = 14f * density
+                for ((a, b) in listOf(
+                    Offset(c.left, c.center.y - ml) to Offset(c.left, c.center.y + ml),
+                    Offset(c.right, c.center.y - ml) to Offset(c.right, c.center.y + ml),
+                    Offset(c.center.x - ml, c.top) to Offset(c.center.x + ml, c.top),
+                    Offset(c.center.x - ml, c.bottom) to Offset(c.center.x + ml, c.bottom),
+                )) {
+                    drawLine(shadow, a, b, sw + 3f * density, StrokeCap.Round)
+                    drawLine(Color.White, a, b, sw, StrokeCap.Round)
                 }
             }
             if (busy) CircularProgressIndicator(Modifier.align(Alignment.Center))
@@ -238,4 +255,22 @@ fun CropPane(
             Button(onClick = { onApply(turns, crop) }, enabled = !busy, modifier = Modifier.weight(1f)) { Text("Apply") }
         }
     }
+}
+
+/**
+ * Keeps the system back gesture (screen-edge swipe) off the crop handles: excludes the four
+ * corners and the left/right edge midpoints (Android honors up to 200 dp per screen edge).
+ */
+private fun Modifier.cropGestureExclusion(r: Rect, crop: CropRect, density: Float): Modifier {
+    if (r.width <= 0f) return this
+    val l = r.left + crop.l * r.width; val t = r.top + crop.t * r.height
+    val rr = r.left + crop.r * r.width; val b = r.top + crop.b * r.height
+    val corner = 28f * density
+    val mid = 36f * density
+    val spots = listOf(
+        Rect(Offset(l, t), corner), Rect(Offset(rr, t), corner),
+        Rect(Offset(l, b), corner), Rect(Offset(rr, b), corner),
+        Rect(Offset(l, (t + b) / 2), mid), Rect(Offset(rr, (t + b) / 2), mid),
+    )
+    return spots.fold(this) { m, spot -> m.systemGestureExclusion { spot } }
 }

@@ -1,6 +1,7 @@
 package com.subspace.stickercreator.ui.burst
 
 import android.app.Application
+import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.subspace.stickercreator.data.WorkFiles
@@ -37,11 +38,18 @@ class BurstViewModel(app: Application) : AndroidViewModel(app) {
         val projectId: String? = null,
     )
 
-    private val _ui = MutableStateFlow(Ui())
+    private val prefs = app.getSharedPreferences("burst", Context.MODE_PRIVATE)
+    private val _ui = MutableStateFlow(Ui(count = prefs.getInt(KEY_COUNT, 12).coerceIn(MIN_COUNT, MAX_COUNT)))
     val ui: StateFlow<Ui> = _ui.asStateFlow()
     private var job: Job? = null
 
-    fun setCount(n: Int) = _ui.update { if (it.phase == Phase.READY) it.copy(count = n) else it }
+    /** Sets the number of frames (clamped to [MIN_COUNT]..[MAX_COUNT]); remembered for next time. */
+    fun setCount(n: Int) {
+        if (_ui.value.phase != Phase.READY) return
+        val c = n.coerceIn(MIN_COUNT, MAX_COUNT)
+        _ui.update { it.copy(count = c) }
+        prefs.edit().putInt(KEY_COUNT, c).apply()
+    }
 
     fun start(rig: CameraRig, motion: () -> MotionSnapshot) {
         if (_ui.value.phase != Phase.READY) return
@@ -93,5 +101,12 @@ class BurstViewModel(app: Application) : AndroidViewModel(app) {
     fun reset() {
         job?.cancel()
         _ui.update { Ui(count = it.count) }
+    }
+
+    companion object {
+        const val MIN_COUNT = 2
+        const val MAX_COUNT = 64
+        val PRESETS = listOf(8, 12, 20)
+        private const val KEY_COUNT = "count"
     }
 }

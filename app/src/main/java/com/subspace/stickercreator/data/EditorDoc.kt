@@ -37,6 +37,8 @@ enum class BrushKind(val label: String) {
     PAPER("White space"),
     /** Paper pixels under the brush only, judged per pixel (works in narrow corners). */
     REFINE("Refine"),
+    /** Local outline cleanup: removes splats / paper slivers outside the black outline under the brush. */
+    CLEANUP("Cleanup"),
 }
 
 /**
@@ -53,7 +55,7 @@ data class SelectionOp(
     val brush: BrushKind = BrushKind.PAINT,
     /** Brush radius as a fraction of the shorter image side. */
     val radius: Float = 0.02f,
-    /** Refine brush: run Outline cleanup, but only inside the stroke (mode is not used). */
+    /** Legacy (older saved docs): Refine brush with cleanup = the [BrushKind.CLEANUP] brush. */
     val cleanup: Boolean = false,
     /** This step's own "is it paper?" tolerance (0..1); null = the Cutout tab's value. */
     val tolerance: Float? = null,
@@ -68,10 +70,15 @@ data class SelectionOp(
             SelectTool.BRUSH -> brush != BrushKind.PAINT
         }
 
+    /** Cleanup brush (removes only; mode is not used). */
+    val isCleanupBrush: Boolean
+        get() = tool == SelectTool.BRUSH && (brush == BrushKind.CLEANUP || (brush == BrushKind.REFINE && cleanup))
+
     fun effectiveTolerance(global: Float) = tolerance ?: global
 
     /** Cleanup bridges gaps more aggressively by default. */
-    fun effectiveGapClose(global: Float) = gapClose ?: if (tool == SelectTool.CLEANUP) maxOf(global, 0.45f) else global
+    fun effectiveGapClose(global: Float) =
+        gapClose ?: if (tool == SelectTool.CLEANUP || isCleanupBrush) maxOf(global, 0.45f) else global
 }
 
 /** Complete, serializable editor state; the undo/redo history is a list of these. */

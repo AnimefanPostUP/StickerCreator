@@ -57,7 +57,7 @@ class MaskComposer : AutoCloseable {
         val h = ctx.h
         val short = min(w, h)
         if (op.tool == SelectTool.CLEANUP) return ctx.outlineCleanup(cur)
-        if (op.tool == SelectTool.BRUSH && op.brush == BrushKind.REFINE && op.cleanup) return localCleanup(ctx, cur, op)
+        if (op.isCleanupBrush) return brushCleanup(ctx, cur, op)
         val pts = op.points.chunked(2).filter { it.size == 2 }.map { Point(it[0] * w.toDouble(), it[1] * h.toDouble()) }
         val region: Mat = when (op.tool) {
             SelectTool.AUTO ->
@@ -73,6 +73,7 @@ class MaskComposer : AutoCloseable {
                     BrushKind.ELEMENT -> ctx.elements(stroke).also { stroke.release() }
                     BrushKind.PAPER -> ctx.whiteSpace(stroke).also { stroke.release() }
                     BrushKind.REFINE -> ctx.refine(stroke).also { stroke.release() }
+                    BrushKind.CLEANUP -> error("handled above")
                 }
             }
             SelectTool.CLEANUP -> error("handled above")
@@ -92,16 +93,12 @@ class MaskComposer : AutoCloseable {
         return out
     }
 
-    /** Outline cleanup applied only where the brush went; the rest of the selection is kept. */
-    private fun localCleanup(ctx: Segmentation.Context, cur: Mat, op: SelectionOp): Mat {
+    /** Local outline cleanup where the brush went; the rest of the selection is kept. */
+    private fun brushCleanup(ctx: Segmentation.Context, cur: Mat, op: SelectionOp): Mat {
         val short = min(ctx.w, ctx.h)
         val pts = op.points.chunked(2).filter { it.size == 2 }.map { Point(it[0] * ctx.w.toDouble(), it[1] * ctx.h.toDouble()) }
         val stroke = strokeMask(ctx.w, ctx.h, pts, max(1.0, op.radius * short.toDouble()))
-        val cleaned = ctx.outlineCleanup(cur)
-        val out = cur.clone()
-        cleaned.copyTo(out, stroke) // inside the stroke: cleaned result
-        cleaned.release(); stroke.release()
-        return out
+        return ctx.brushCleanup(cur, stroke).also { stroke.release() }
     }
 
     private fun strokeMask(w: Int, h: Int, pts: List<Point>, r: Double): Mat {

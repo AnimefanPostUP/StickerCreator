@@ -1,5 +1,7 @@
 package com.subspace.stickercreator.ui.scan
 
+import androidx.compose.material.icons.filled.WbSunny
+import com.subspace.stickercreator.ui.common.Tracks
 import android.graphics.Bitmap
 import androidx.compose.material.icons.filled.Compare
 import androidx.compose.material3.FilterChip
@@ -176,6 +178,7 @@ fun ScanScreen(
                 )
                 CompactSlider(
                     "Glare rejection", ui.glare, 0f..1f, 0.6f,
+                    icon = Icons.Filled.WbSunny, track = Tracks.Glare,
                     onChange = vm::setGlareLive, onCommit = vm::commitGlare,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

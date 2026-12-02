@@ -234,6 +234,63 @@ object Segmentation {
             return res
         }
 
+        /**
+         * Cleanup brush: a gentle, local outline cleanup. Only removes, only inside [stroke]:
+         *  - selected non-outline pixels under the brush that connect to the already transparent
+         *    area *without crossing a (gap-bridged) dark outline* and *without leaving the stroke*
+         *    -> color splats / paper outside the outline go, but a leak through an outline gap can
+         *    never run off into the drawing's interior;
+         *  - narrow raw-paper slivers (judged on the whole image, so the brush edge does not make
+         *    wide areas look narrow) that touch the transparent area, within the stroke.
+         * Dark strokes are never removed.
+         */
+        fun brushCleanup(cur: Mat, stroke: Mat): Mat {
+            val dark = darkMask(flat, p.tolerance)
+            val closed = if (p.gapRadius >= 1f) closeByDistance(dark, p.gapRadius) else dark.clone()
+            val notCur = Mat(); Core.bitwise_not(cur, notCur)
+
+            // 1. splats: flood from the transparent area through stroke ∖ outline
+            val passable = Mat()
+            Core.bitwise_not(closed, passable)
+            Core.bitwise_and(passable, stroke, passable)
+            Core.bitwise_and(passable, cur, passable)
+            val remove = reachedFrom(notCur, passable)
+
+            // 2. narrow raw-paper slivers between outline parts
+            val rawPaper = Mat(); Core.bitwise_not(rawInk, rawPaper)
+            val cand = Mat(); Core.bitwise_and(rawPaper, cur, cand)
+            val rn = max(2.0, p.gapRadius * 0.5)
+            val k = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(2 * rn + 1, 2 * rn + 1))
+            val wide = Mat()
+            Imgproc.morphologyEx(cand, wide, Imgproc.MORPH_OPEN, k)
+            k.release()
+            Core.subtract(cand, wide, cand)          // narrow paper only
+            Core.bitwise_and(cand, stroke, cand)
+            val slivers = reachedFrom(notCur, cand)
+            Core.bitwise_or(remove, slivers, remove)
+
+            Core.subtract(remove, dark, remove)
+            val out = Mat()
+            Core.subtract(cur, remove, out)
+            listOf(dark, closed, notCur, passable, rawPaper, cand, wide, slivers, remove).forEach { it.release() }
+            return out
+        }
+
+        /** Pixels of [through] 4-connected (via [through]) to a pixel of [seed]. */
+        private fun reachedFrom(seed: Mat, through: Mat): Mat {
+            val both = Mat(); Core.bitwise_or(seed, through, both)
+            val labels = labelsOf(both, 4)
+            both.release()
+            val sd = bytesOf(seed)
+            val hit = BooleanArray(labels.max() + 1)
+            for (i in 0 until n) if (sd[i].toInt() != 0) hit[labels[i]] = true
+            hit[0] = false
+            val th = bytesOf(through)
+            val out = ByteArray(n)
+            for (i in 0 until n) if (th[i].toInt() != 0 && hit[labels[i]]) out[i] = -1
+            return Mat(h, w, CvType.CV_8UC1).apply { put(0, 0, out) }
+        }
+
         /** 255 where [m] is 255 and 4-connected to the image border. */
         private fun connectedToBorder(m: Mat): Mat {
             val padded = Mat()

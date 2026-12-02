@@ -37,6 +37,10 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
     private var flat: Mat? = null
     private var flatRgb8: Mat? = null
 
+    /** The light-corrected image as is (ink source). */
+    private var plain: Bitmap? = null
+    private var baseKey: Any? = null
+    /** Colors as shown: [plain], or color-smoothed / quantized. */
     private var base: Bitmap? = null
     private var inkKey: Any? = null
     private var ink: Bitmap? = null
@@ -65,8 +69,19 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
             flat = f
             flatRgb8 = LinearColor.linearToSrgb8(f)
             flatKey = s.paperFlatten
-            base = LinearColor.rgb8ToBitmap(flatRgb8!!)
+            plain = LinearColor.rgb8ToBitmap(flatRgb8!!)
             inkKey = null
+            baseKey = null
+        }
+
+        // 1b. color smoothing / quantization (the ink layer keeps the unsmoothed image)
+        val bk = listOf(flatKey, pp.colorSmoothPx, s.colorSmooth, s.colorLevels)
+        if (baseKey != bk) {
+            base = if (pp.colorSmoothPx < 0.5f && s.colorLevels < 2) plain else {
+                val m = ColorSimplify.apply(flatRgb8!!, pp.colorSmoothPx, s.colorSmooth, s.colorLevels)
+                LinearColor.rgb8ToBitmap(m).also { m.release() }
+            }
+            baseKey = bk
         }
 
         // 2. ink source: a pre-blurred copy, so the soft threshold yields smooth curves
@@ -80,7 +95,7 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
                 Imgproc.GaussianBlur(flatRgb8!!, blurred, Size(0.0, 0.0), lineSigma)
                 LinearColor.rgb8ToBitmap(blurred).also { blurred.release() }
             } else {
-                base
+                plain
             }
             inkKey = ik
         }

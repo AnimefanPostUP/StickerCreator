@@ -33,6 +33,10 @@ data class EditSettings(
     val tint: Float = 0f,           // -1 (green) .. 1 (magenta)
     val hue: Float = 0f,            // -180..180 degrees
     val saturation: Float = 0f,     // -1..1
+    /** CPU: edge-preserving color smoothing, 0..1 (flattens paper grain / marker streaks). */
+    val colorSmooth: Float = 0f,
+    /** CPU: reduce to this many flat colors; 0 = off. */
+    val colorLevels: Int = 0,
 
     // --- Ink / line art (shader, except lineSmoothing) ---
     val inkThreshold: Float = 0.45f,   // luminance below which a pixel counts as ink
@@ -68,6 +72,7 @@ data class EditSettings(
         borderPx = borderWidth * shortSide * 0.06f,
         bridgePx = borderBridge * borderBridge * shortSide * 0.06f,
         minSpeckFraction = minSpeck * minSpeck * 0.002f,
+        colorSmoothPx = colorSmooth * colorSmooth * shortSide * 0.03f,
     )
 
     /** Key over everything that affects the CPU mask (the shader stage does not need it). */
@@ -81,4 +86,5 @@ data class PixelParams(
     val borderPx: Float,
     val bridgePx: Float,
     val minSpeckFraction: Float,
+    val colorSmoothPx: Float,
 )

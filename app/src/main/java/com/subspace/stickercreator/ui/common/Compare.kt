@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -56,18 +57,21 @@ fun DrawScope.drawCompare(state: CompareState, d: Rect, before: ImageBitmap, dra
     drawLine(Color.Black.copy(alpha = 0.5f), Offset(sx, 0f), Offset(sx, size.height), 4f * dp)
     drawLine(Color.White, Offset(sx, 0f), Offset(sx, size.height), 2f * dp)
     val c = Offset(sx, size.height / 2)
-    drawCircle(Color.White, 16f * dp, c)
-    drawCircle(Color.Black.copy(alpha = 0.4f), 16f * dp, c, style = Stroke(1.5f * dp))
-    val a = 5f * dp
+    drawCircle(Color.Black.copy(alpha = 0.25f), KNOB_RADIUS_DP * dp + 2f * dp, c)
+    drawCircle(Color.White, KNOB_RADIUS_DP * dp, c)
+    drawCircle(Color.Black.copy(alpha = 0.4f), KNOB_RADIUS_DP * dp, c, style = Stroke(1.5f * dp))
+    val a = 6f * dp
     for (dir in listOf(-1f, 1f)) {
-        val tip = Offset(c.x + dir * 10f * dp, c.y)
+        val tip = Offset(c.x + dir * 14f * dp, c.y)
         drawLine(Color.DarkGray, tip, Offset(tip.x - dir * a, c.y - a), 2f * dp, StrokeCap.Round)
         drawLine(Color.DarkGray, tip, Offset(tip.x - dir * a, c.y + a), 2f * dp, StrokeCap.Round)
     }
 }
 
+private const val KNOB_RADIUS_DP = 24f
+
 /**
- * Drag target over the bar (48 dp wide; drags elsewhere still pan/zoom/select) and the two
+ * Drag target over the bar (64 dp wide; drags elsewhere still pan/zoom/select) and the two
  * labels. Place inside the same Box as the canvas; [display] returns the current image rect.
  */
 @Composable
@@ -85,8 +89,13 @@ fun BoxScope.CompareHandle(
     val sx = state.screenX(display(), canvasWidth.toFloat())
     Box(
         Modifier
-            .offset { IntOffset((sx - 24f * density).roundToInt(), 0) }
-            .width(48.dp).fillMaxHeight()
+            .offset { IntOffset((sx - 32f * density).roundToInt(), 0) }
+            .width(64.dp).fillMaxHeight()
+            // the knob region is not a system back-swipe zone, even when the bar is at the screen edge
+            .systemGestureExclusion { lc ->
+                val cy = lc.size.height / 2f
+                Rect(0f, cy - 90f * density, lc.size.width.toFloat(), cy + 90f * density)
+            }
             .pointerInput(state) {
                 detectHorizontalDragGestures { change, dx ->
                     change.consume()
