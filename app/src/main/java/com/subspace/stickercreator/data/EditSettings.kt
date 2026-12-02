@@ -1,0 +1,82 @@
+package com.subspace.stickercreator.data
+
+import kotlinx.serialization.Serializable
+
+@Serializable
+enum class RenderMode(val label: String) {
+    /** Natural colors, paper lighting corrected. */
+    COLOR("Color"),
+    /** Colors kept, ink crushed to pure black and paper pushed to pure white. */
+    HIGH_CONTRAST("High contrast"),
+    /** Smooth black/white line art (blur + soft threshold gives clean, vector-like curves). */
+    LINE_ART("Line art"),
+}
+
+/**
+ * All user-adjustable parameters. Size-dependent values are stored resolution independent
+ * (0..1 sliders) and converted to pixels by [toPixels] so preview and full-res export match.
+ *
+ * GPU (shader) parameters re-render instantly; CPU parameters (marked) trigger a re-segmentation.
+ */
+@Serializable
+data class EditSettings(
+    val mode: RenderMode = RenderMode.COLOR,
+
+    // --- Tone (shader) ---
+    val exposure: Float = 0f,       // -2..2 EV
+    val contrast: Float = 0f,       // -1..1
+    val shadows: Float = 0f,        // -1..1  ("dark spots": + lifts, - deepens)
+    val highlights: Float = 0f,     // -1..1
+
+    // --- Color (shader) ---
+    val temperature: Float = 0f,    // -1 (cool) .. 1 (warm)
+    val tint: Float = 0f,           // -1 (green) .. 1 (magenta)
+    val hue: Float = 0f,            // -180..180 degrees
+    val saturation: Float = 0f,     // -1..1
+
+    // --- Ink / line art (shader, except lineSmoothing) ---
+    val inkThreshold: Float = 0.45f,   // luminance below which a pixel counts as ink
+    val inkSoftness: Float = 0.08f,    // width of the soft threshold (anti-aliasing)
+    val lineSmoothing: Float = 0.35f,  // CPU: pre-blur before threshold, 0..1
+    val lineArtTransparentPaper: Boolean = false,
+    val inkColorArgb: Int = 0xFF000000.toInt(),
+
+    // --- Paper & cutout (CPU) ---
+    val paperFlatten: Float = 1f,      // 0..1 strength of white-paper lighting correction
+    val cutout: Boolean = true,
+    val paperTolerance: Float = 0.5f,  // 0..1 how forgiving "is this paper?" is
+    val gapClose: Float = 0.3f,        // 0..1 bridges gaps in the black outline
+    val edgeSmooth: Float = 0.3f,      // 0..1 smooths the cut edge, removes thin pencil lines
+    val fillHoles: Boolean = true,     // keep paper enclosed by the outline (else punch it out)
+    val minSpeck: Float = 0.3f,        // 0..1 removes small detached dots
+
+    // --- Sticker border (CPU mask, shader color) ---
+    val borderWidth: Float = 0f,       // 0..1
+    val borderColorArgb: Int = 0xFFFFFFFF.toInt(),
+    /** Fill every transparent area enclosed by the sticker (holes, gaps the border closed). */
+    val borderFillInside: Boolean = false,
+    val borderBridge: Float = 0f,      // 0..1 fills narrow slits / inner corners of the outline
+) {
+    /** Pixel values for an image whose shorter side is [shortSide] px. */
+    fun toPixels(shortSide: Int) = PixelParams(
+        // Quadratic: fine control for small gaps, up to 8% of the image for sketchy open outlines.
+        gapRadius = gapClose * gapClose * shortSide * 0.08f,
+        edgeSigma = (edgeSmooth * shortSide * 0.004f).toDouble(),
+        lineSigma = (lineSmoothing * shortSide * 0.0025f).toDouble(),
+        borderPx = borderWidth * shortSide * 0.06f,
+        bridgePx = borderBridge * borderBridge * shortSide * 0.06f,
+        minSpeckFraction = minSpeck * minSpeck * 0.002f,
+    )
+
+    /** Key over everything that affects the CPU mask (the shader stage does not need it). */
+    fun maskKey() = listOf(cutout, paperTolerance, gapClose, edgeSmooth, fillHoles, minSpeck)
+}
+
+data class PixelParams(
+    val gapRadius: Float,
+    val edgeSigma: Double,
+    val lineSigma: Double,
+    val borderPx: Float,
+    val bridgePx: Float,
+    val minSpeckFraction: Float,
+)

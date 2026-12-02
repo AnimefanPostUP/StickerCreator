@@ -1,0 +1,80 @@
+package com.subspace.stickercreator.data
+
+import kotlinx.serialization.Serializable
+
+/** How a selection tool combines its region with the current selection. */
+@Serializable
+enum class SelectMode(val label: String) { NEW("New"), ADD("Add"), SUBTRACT("Remove") }
+
+@Serializable
+enum class SelectTool(val label: String) {
+    /** Tap an element: selects the whole drawing under the finger (outline + inside). */
+    AUTO("Tap"),
+    /** Freehand loop. */
+    LASSO("Lasso"),
+    /** Straight-line lasso: tap the corners. */
+    POLYGON("Polygon"),
+    /** Paint with a brush (see [BrushKind]). */
+    BRUSH("Brush"),
+    /**
+     * "Outline cleanup" (a button, not a pointer tool): keeps only what black outlines enclose,
+     * drops color splats outside them and narrow paper slivers between outline parts.
+     */
+    CLEANUP("Outline cleanup"),
+    ;
+
+    /** Shown as a pointer tool in the tool row. */
+    val isPointerTool get() = this != CLEANUP
+}
+
+@Serializable
+enum class BrushKind(val label: String) {
+    /** Plain mask painting. */
+    PAINT("Paint"),
+    /** Adds/removes whole ink elements (lines, dots, strokes) touched by the brush. */
+    ELEMENT("Elements"),
+    /** Adds/removes only paper: enclosed white areas touched + paper under the brush. */
+    PAPER("White space"),
+    /** Paper pixels under the brush only, judged per pixel (works in narrow corners). */
+    REFINE("Refine"),
+}
+
+/**
+ * One selection step. Points are normalized (0..1) image coordinates, flattened x0,y0,x1,y1...,
+ * so the same list re-renders at preview and at export resolution.
+ */
+@Serializable
+data class SelectionOp(
+    val tool: SelectTool,
+    val mode: SelectMode,
+    val points: List<Float>,
+    /** Lasso/polygon: keep only the drawing inside the loop (paper is dropped). */
+    val smart: Boolean = true,
+    val brush: BrushKind = BrushKind.PAINT,
+    /** Brush radius as a fraction of the shorter image side. */
+    val radius: Float = 0.02f,
+    /** This step's own "is it paper?" tolerance (0..1); null = the Cutout tab's value. */
+    val tolerance: Float? = null,
+    /** This step's own outline gap closing (0..1); null = the Cutout tab's value. */
+    val gapClose: Float? = null,
+) {
+    /** Whether the step depends on ink detection (and so has sensitivity / gap settings). */
+    val isAdjustable: Boolean
+        get() = when (tool) {
+            SelectTool.AUTO, SelectTool.CLEANUP -> true
+            SelectTool.LASSO, SelectTool.POLYGON -> smart
+            SelectTool.BRUSH -> brush != BrushKind.PAINT
+        }
+
+    fun effectiveTolerance(global: Float) = tolerance ?: global
+
+    /** Cleanup bridges gaps more aggressively by default. */
+    fun effectiveGapClose(global: Float) = gapClose ?: if (tool == SelectTool.CLEANUP) maxOf(global, 0.45f) else global
+}
+
+/** Complete, serializable editor state; the undo/redo history is a list of these. */
+@Serializable
+data class EditorDoc(
+    val settings: EditSettings = EditSettings(),
+    val ops: List<SelectionOp> = emptyList(),
+)

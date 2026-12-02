@@ -1,0 +1,191 @@
+package com.subspace.stickercreator.ui.common
+
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.unit.IntSize
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * Pan/zoom of an image inside a container. The image is first fitted ([fitRect]), then scaled
+ * by [scale] and translated by [offset]: displayed = fit * scale + offset.
+ */
+@Stable
+class ZoomState {
+    var scale by mutableFloatStateOf(1f)
+        private set
+    var offset by mutableStateOf(Offset.Zero)
+        private set
+
+    val isZoomed get() = scale != 1f || offset != Offset.Zero
+
+    fun reset() {
+        scale = 1f
+        offset = Offset.Zero
+    }
+
+    /** Zoom by [zoom] around [centroid], then move by [pan] (all in container pixels). */
+    fun transform(centroid: Offset, pan: Offset, zoom: Float) {
+        val ns = (scale * zoom).coerceIn(1f, 16f)
+        val z = ns / scale
+        offset = centroid + pan - (centroid - offset) * z
+        scale = ns
+    }
+
+    fun display(fit: Rect) = Rect(
+        fit.left * scale + offset.x, fit.top * scale + offset.y,
+        fit.right * scale + offset.x, fit.bottom * scale + offset.y,
+    )
+}
+
+fun fitRect(container: IntSize, imgW: Int, imgH: Int): Rect {
+    if (imgW <= 0 || imgH <= 0 || container.width == 0) return Rect.Zero
+    val sc = min(container.width.toFloat() / imgW, container.height.toFloat() / imgH)
+    val w = imgW * sc
+    val h = imgH * sc
+    val l = (container.width - w) / 2
+    val t = (container.height - h) / 2
+    return Rect(l, t, l + w, t + h)
+}
+
+/** Container position -> normalized image coordinates for a displayed rect. */
+fun Rect.toNormalized(p: Offset) = Offset((p.x - left) / width, (p.y - top) / height)
+
+/** Normalized image coordinates -> container position. */
+fun Rect.fromNormalized(n: Offset) = Offset(left + n.x * width, top + n.y * height)
+
+/**
+ * Two fingers always pan/zoom. One finger drives the active tool ([toolActive]) or pans.
+ * A second finger landing mid-stroke cancels the stroke.
+ */
+@Composable
+fun Modifier.zoomAndTools(
+    zoom: ZoomState,
+    toolActive: Boolean,
+    onStart: (Offset) -> Unit = {},
+    onMove: (Offset) -> Unit = {},
+    onEnd: (isTap: Boolean, at: Offset) -> Unit = { _, _ -> },
+    onCancel: () -> Unit = {},
+): Modifier {
+    val start by rememberUpdatedState(onStart)
+    val move by rememberUpdatedState(onMove)
+    val end by rememberUpdatedState(onEnd)
+    val cancel by rememberUpdatedState(onCancel)
+    val tool by rememberUpdatedState(toolActive)
+    return pointerInput(zoom) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            val useTool = tool
+            var multi = false
+            var maxMove = 0f
+            var last = down.position
+            if (useTool) start(down.position)
+            while (true) {
+                val ev = awaitPointerEvent()
+                val pressed = ev.changes.filter { it.pressed }
+                if (pressed.isEmpty()) break
+                if (pressed.size >= 2) {
+                    if (!multi) {
+                        multi = true
+                        if (useTool) cancel()
+                    }
+                    zoom.transform(ev.calculateCentroid(useCurrent = true), ev.calculatePan(), ev.calculateZoom())
+                    ev.changes.forEach { it.consume() }
+                } else if (!multi) {
+                    val ch = pressed[0]
+                    maxMove = max(maxMove, (ch.position - down.position).getDistance())
+                    if (useTool) move(ch.position)
+                    else zoom.transform(ch.position, ch.position - ch.previousPosition, 1f)
+                    last = ch.position
+                    ch.consume()
+                }
+            }
+            if (useTool && !multi) end(maxMove < 14f, last)
+        }
+    }
+}
+
+enum class PreviewBackground(val label: String) {
+    CHECKER_LIGHT("Light checker"),
+    CHECKER_DARK("Dark checker"),
+    STRIPES("Moving stripes"),
+    GREEN("Green"),
+    RED("Red"),
+    BLUE("Blue"),
+}
+
+/** Phase 0..1 for the moving-stripes background (only animates while that background is shown). */
+@Composable
+fun stripePhase(active: Boolean): State<Float> {
+    if (!active) return rememberUpdatedState(0f)
+    val t = rememberInfiniteTransition(label = "stripes")
+    return t.animateFloat(0f, 1f, infiniteRepeatable(tween(1600, easing = LinearEasing), RepeatMode.Restart), label = "phase")
+}
+
+fun DrawScope.drawPreviewBackground(r: Rect, bg: PreviewBackground, phase: Float) {
+    clipRect(r.left, r.top, r.right, r.bottom) {
+        when (bg) {
+            PreviewBackground.CHECKER_LIGHT -> checker(r, Color(0xFFF2F2F2), Color(0xFFD4D4D4))
+            PreviewBackground.CHECKER_DARK -> checker(r, Color(0xFF2E2E2E), Color(0xFF3F3F3F))
+            PreviewBackground.GREEN -> drawRect(Color(0xFF00FF00), r.topLeft, r.size)
+            PreviewBackground.RED -> drawRect(Color(0xFFFF0000), r.topLeft, r.size)
+            PreviewBackground.BLUE -> drawRect(Color(0xFF0000FF), r.topLeft, r.size)
+            PreviewBackground.STRIPES -> {
+                drawRect(Color(0xFF9E9E9E), r.topLeft, r.size)
+                val w = 10f * density // stripe width
+                val period = 2 * w
+                val shift = phase * period
+                var x = r.left - r.height - period + shift
+                while (x < r.right + period) {
+                    drawLine(
+                        Color(0xFF616161),
+                        Offset(x, r.bottom), Offset(x + r.height, r.top),
+                        strokeWidth = w,
+                    )
+                    x += period
+                }
+            }
+        }
+    }
+}
+
+private fun DrawScope.checker(r: Rect, a: Color, b: Color) {
+    val cell = 12f * density
+    drawRect(a, r.topLeft, r.size)
+    var y = r.top
+    var row = 0
+    while (y < r.bottom) {
+        var x = r.left + if (row % 2 == 0) 0f else cell
+        while (x < r.right) {
+            drawRect(b, Offset(x, y), Size(cell, cell))
+            x += cell * 2
+        }
+        y += cell
+        row++
+    }
+}

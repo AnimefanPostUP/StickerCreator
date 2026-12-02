@@ -1,0 +1,310 @@
+package com.subspace.stickercreator.ui.editor
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.subspace.stickercreator.data.EditSettings
+import com.subspace.stickercreator.data.EditorDoc
+import com.subspace.stickercreator.data.Preset
+import com.subspace.stickercreator.data.PresetRepository
+import com.subspace.stickercreator.data.SelectMode
+import com.subspace.stickercreator.data.SelectionOp
+import com.subspace.stickercreator.data.WorkFiles
+import com.subspace.stickercreator.image.BitmapIO
+import com.subspace.stickercreator.image.GpuRenderer
+import com.subspace.stickercreator.image.StickerPipeline
+import com.subspace.stickercreator.scan.Project
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.max
+import kotlin.math.min
+
+class EditorViewModel(app: Application) : AndroidViewModel(app) {
+
+    data class Ui(
+        val doc: EditorDoc = EditorDoc(),
+        val preview: Bitmap? = null,
+        val imageW: Int = 0,
+        val imageH: Int = 0,
+        val shots: Int = 1,
+        val processing: Boolean = false,
+        val exporting: Boolean = false,
+        val exportedUri: Uri? = null,
+        val message: String? = null,
+        val canUndo: Boolean = false,
+        val canRedo: Boolean = false,
+        val maskView: Boolean = false,
+        /** Unprocessed source at preview size (for the before/after compare bar). */
+        val original: Bitmap? = null,
+    )
+
+    val presets = PresetRepository(app)
+
+    private val _ui = MutableStateFlow(Ui())
+    val ui: StateFlow<Ui> = _ui.asStateFlow()
+
+    private var projectDir: File? = null
+    private var loadedVersion = -1
+    private var pipeline: StickerPipeline? = null
+    private val renderer = GpuRenderer()
+    private val mutex = Mutex()
+    private val renderRequests = MutableStateFlow(0L)
+
+    // Undo/redo: snapshots of the complete editor state.
+    private val history = ArrayList<EditorDoc>()
+    private var hIndex = -1
+
+    init {
+        // Latest-wins render loop: slider drags coalesce; CPU stages are cached in the pipeline,
+        // so tone/color changes only re-run the GPU shader.
+        viewModelScope.launch(Dispatchers.Default) {
+            renderRequests.collectLatest { v ->
+                if (v == 0L) return@collectLatest
+                delay(12)
+                render()
+            }
+        }
+    }
+
+    // ---------------- loading ----------------
+
+    fun load(projectId: String) {
+        val dir = WorkFiles.projectDir(getApplication(), projectId)
+        if (projectDir == dir) { reloadIfChanged(); return }
+        projectDir = dir
+        viewModelScope.launch(Dispatchers.Default) {
+            val m = Project.readManifest(dir)
+            if (m == null) {
+                _ui.update { it.copy(message = "Project not found") }
+                return@launch
+            }
+            history.clear(); history += m.doc; hIndex = 0
+            _ui.update { it.copy(doc = m.doc, canUndo = false, canRedo = false) }
+            loadSource(dir, m.version, m.frames.size + 1)
+        }
+    }
+
+    /** After returning from "Add shots": reload the image if the stack changed. */
+    fun reloadIfChanged() {
+        val dir = projectDir ?: return
+        viewModelScope.launch(Dispatchers.Default) {
+            val m = Project.readManifest(dir) ?: return@launch
+            if (m.version != loadedVersion && loadedVersion >= 0) loadSource(dir, m.version, m.frames.size + 1)
+        }
+    }
+
+    private suspend fun loadSource(dir: File, version: Int, shots: Int) {
+        val result = runCatching {
+            val src = BitmapIO.decode(File(dir, Project.SOURCE), StickerPipeline.PREVIEW_MAX)
+            mutex.withLock {
+                pipeline?.close()
+                pipeline = StickerPipeline(src)
+            }
+            src
+        }
+        result.onSuccess { src ->
+            loadedVersion = version
+            _ui.update { it.copy(imageW = src.width, imageH = src.height, shots = shots, original = src) }
+            requestRender()
+        }.onFailure { e -> _ui.update { it.copy(message = "Could not open image: ${e.message}") } }
+    }
+
+    // ---------------- rendering ----------------
+
+    private fun requestRender() = renderRequests.update { it + 1 }
+
+    private suspend fun render() {
+        val p = pipeline ?: return
+        val state = _ui.value
+        _ui.update { it.copy(processing = true) }
+        val bmp = runCatching {
+            mutex.withLock {
+                val layers = p.prepare(state.doc)
+                renderer.render(layers, state.doc.settings, state.maskView)
+            }
+        }
+        _ui.update {
+            it.copy(
+                preview = bmp.getOrNull() ?: it.preview,
+                processing = false,
+                message = bmp.exceptionOrNull()?.let { e -> "Render failed: ${e.message}" } ?: it.message,
+            )
+        }
+    }
+
+    // ---------------- editing + history ----------------
+
+    /** Live change (e.g. while dragging a slider). Call [commit] when the gesture ends. */
+    fun setLive(change: (EditorDoc) -> EditorDoc) {
+        _ui.update { it.copy(doc = change(it.doc), exportedUri = null) }
+        requestRender()
+    }
+
+    fun updateSettings(change: (EditSettings) -> EditSettings) = setLive { it.copy(settings = change(it.settings)) }
+
+    /** Change + commit in one step (buttons, toggles, selection operations). */
+    fun edit(change: (EditorDoc) -> EditorDoc) {
+        setLive(change)
+        commit()
+    }
+
+    fun commit() {
+        val d = _ui.value.doc
+        if (hIndex >= 0 && history[hIndex] == d) return
+        while (history.size > hIndex + 1) history.removeAt(history.size - 1)
+        history += d
+        if (history.size > MAX_HISTORY) history.removeAt(0)
+        hIndex = history.size - 1
+        historyChanged()
+    }
+
+    fun undo() {
+        if (hIndex <= 0) return
+        hIndex--
+        _ui.update { it.copy(doc = history[hIndex], exportedUri = null) }
+        historyChanged()
+        requestRender()
+    }
+
+    fun redo() {
+        if (hIndex >= history.size - 1) return
+        hIndex++
+        _ui.update { it.copy(doc = history[hIndex], exportedUri = null) }
+        historyChanged()
+        requestRender()
+    }
+
+    private fun historyChanged() {
+        _ui.update { it.copy(canUndo = hIndex > 0, canRedo = hIndex < history.size - 1) }
+        val dir = projectDir ?: return
+        val doc = _ui.value.doc
+        viewModelScope.launch(Dispatchers.IO) { Project.saveDoc(dir, doc) }
+    }
+
+    fun addOp(op: SelectionOp) = edit { d ->
+        // "New" replaces the selection, so earlier operations no longer matter.
+        d.copy(ops = if (op.mode == SelectMode.NEW) listOf(op) else d.ops + op)
+    }
+
+    /**
+     * Changes the most recent selection step (e.g. its own sensitivity after a tap).
+     * [commit] = false while a slider is dragged; call [commit] when it is released.
+     */
+    fun adjustLastOp(commit: Boolean = false, change: (SelectionOp) -> SelectionOp) {
+        if (_ui.value.doc.ops.isEmpty()) return
+        setLive { d -> d.copy(ops = d.ops.dropLast(1) + change(d.ops.last())) }
+        if (commit) commit()
+    }
+
+    fun clearSelection() = edit { it.copy(ops = emptyList()) }
+
+    fun setMaskView(on: Boolean) {
+        _ui.update { it.copy(maskView = on) }
+        requestRender()
+    }
+
+    fun applyPreset(p: Preset) {
+        edit { it.copy(settings = p.settings) }
+        _ui.update { it.copy(message = "Preset “${p.name}” applied") }
+    }
+
+    fun savePreset(name: String) {
+        val n = name.trim().ifEmpty { return }
+        presets.save(n, _ui.value.doc.settings)
+        _ui.update { it.copy(message = "Preset “$n” saved") }
+    }
+
+    fun deletePreset(name: String) = presets.delete(name)
+
+    fun clearMessage() = _ui.update { it.copy(message = null) }
+
+    /**
+     * Before adding shots: store the current selection in the project, so alignment and the
+     * paper-light estimate can focus on the drawing.
+     */
+    fun prepareForShots(onReady: (String) -> Unit) {
+        val dir = projectDir ?: return
+        viewModelScope.launch(Dispatchers.Default) {
+            mutex.withLock {
+                pipeline?.currentMaskBitmap()?.let { Project.saveMask(dir, it) }
+            }
+            Project.saveDoc(dir, _ui.value.doc)
+            withContext(Dispatchers.Main) { onReady(dir.name) }
+        }
+    }
+
+    // ---------------- export ----------------
+
+    /** Re-runs the whole pipeline at full resolution and saves a transparent PNG to the gallery. */
+    fun export() {
+        val dir = projectDir ?: return
+        if (_ui.value.exporting) return
+        _ui.update { it.copy(exporting = true) }
+        viewModelScope.launch(Dispatchers.Default) {
+            val doc = _ui.value.doc
+            val result = runCatching {
+                val full = BitmapIO.decode(File(dir, Project.SOURCE), StickerPipeline.EXPORT_MAX)
+                val out = StickerPipeline(full).use { p ->
+                    val layers = p.prepare(doc)
+                    GpuRenderer().use { it.render(layers, doc.settings) }
+                }
+                val trimmed = trimTransparent(out, padding = 8)
+                val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                BitmapIO.exportPngToGallery(getApplication(), trimmed, "sticker_$stamp")
+            }
+            _ui.update {
+                it.copy(
+                    exporting = false,
+                    exportedUri = result.getOrNull(),
+                    message = result.fold({ "Saved to Pictures/StickerCreator" }, { e -> "Export failed: ${e.message}" }),
+                )
+            }
+        }
+    }
+
+    /** Crops fully transparent margins (stickers should be tight around their border). */
+    private fun trimTransparent(bmp: Bitmap, padding: Int): Bitmap {
+        val w = bmp.width
+        val h = bmp.height
+        val row = IntArray(w)
+        var top = h; var bottom = -1; var left = w; var right = -1
+        for (y in 0 until h) {
+            bmp.getPixels(row, 0, w, 0, y, w, 1)
+            var first = -1; var last = -1
+            for (x in 0 until w) if ((row[x] ushr 24) > 2) { if (first < 0) first = x; last = x }
+            if (first >= 0) {
+                top = min(top, y); bottom = y
+                left = min(left, first); right = max(right, last)
+            }
+        }
+        if (bottom < 0) return bmp
+        val l = max(0, left - padding); val t = max(0, top - padding)
+        val r = min(w - 1, right + padding); val b = min(h - 1, bottom + padding)
+        if (l == 0 && t == 0 && r == w - 1 && b == h - 1) return bmp
+        return Bitmap.createBitmap(bmp, l, t, r - l + 1, b - t + 1)
+    }
+
+    override fun onCleared() {
+        renderer.close()
+        pipeline?.close()
+    }
+
+    companion object {
+        private const val MAX_HISTORY = 100
+    }
+}

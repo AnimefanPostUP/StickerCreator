@@ -1,0 +1,646 @@
+package com.subspace.stickercreator.ui.editor
+
+import com.subspace.stickercreator.ui.common.CompareState
+import com.subspace.stickercreator.ui.common.CompareHandle
+import com.subspace.stickercreator.ui.common.drawCompare
+import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.ui.text.font.FontWeight
+import kotlin.math.abs
+import androidx.compose.material3.Surface
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.filled.Compare
+import androidx.compose.material3.FilledTonalIconToggleButton
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.input.pointer.pointerInput
+import kotlin.math.roundToInt
+import android.content.Intent
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Redo
+import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.AddAPhoto
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.FitScreen
+import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Wallpaper
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PrimaryScrollableTabRow
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Tab
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.SnapshotStateList
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.subspace.stickercreator.data.BrushKind
+import com.subspace.stickercreator.data.EditSettings
+import com.subspace.stickercreator.data.RenderMode
+import com.subspace.stickercreator.data.SelectMode
+import com.subspace.stickercreator.data.SelectTool
+import com.subspace.stickercreator.data.SelectionOp
+import com.subspace.stickercreator.ui.common.CompactSlider
+import com.subspace.stickercreator.ui.common.CompactToggle
+import com.subspace.stickercreator.ui.common.PreviewBackground
+import com.subspace.stickercreator.ui.common.ZoomState
+import com.subspace.stickercreator.ui.common.drawPreviewBackground
+import com.subspace.stickercreator.ui.common.fitRect
+import com.subspace.stickercreator.ui.common.fromNormalized
+import com.subspace.stickercreator.ui.common.stripePhase
+import com.subspace.stickercreator.ui.common.toNormalized
+import com.subspace.stickercreator.ui.common.zoomAndTools
+import kotlin.math.min
+
+private val DEFAULTS = EditSettings()
+private val TABS = listOf("Select", "Tone", "Color", "Ink", "Cutout", "Border", "Presets")
+private const val SELECT_TAB = 0
+
+/** Selection tool configuration (UI state, shared by all tools). */
+private class ToolState {
+    var tool by mutableStateOf(SelectTool.LASSO)
+    var mode by mutableStateOf(SelectMode.ADD)
+    var brush by mutableStateOf(BrushKind.PAINT)
+    var radius by mutableFloatStateOf(0.015f)
+    var smart by mutableStateOf(true)
+    /** In-progress lasso / brush stroke, normalized image coordinates. */
+    val stroke: SnapshotStateList<Offset> = mutableStateListOf()
+    /** Polygon vertices placed so far, normalized. */
+    val polygon: SnapshotStateList<Offset> = mutableStateListOf()
+
+    fun op(points: List<Offset>, tool: SelectTool = this.tool) = SelectionOp(
+        tool = tool, mode = mode,
+        points = points.flatMap { listOf(it.x, it.y) },
+        smart = smart, brush = brush, radius = radius,
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun EditorScreen(
+    projectId: String,
+    onBack: () -> Unit,
+    onAddShots: (String) -> Unit,
+    vm: EditorViewModel = viewModel(),
+) {
+    val ctx = LocalContext.current
+    LaunchedEffect(projectId) { vm.load(projectId) }
+    LifecycleResumeEffect(Unit) {
+        vm.reloadIfChanged()
+        onPauseOrDispose { }
+    }
+    val ui by vm.ui.collectAsStateWithLifecycle()
+    val presets by vm.presets.presets.collectAsStateWithLifecycle()
+    val snackbar = remember { SnackbarHostState() }
+    var tab by remember { mutableIntStateOf(SELECT_TAB) }
+    var savePresetDialog by remember { mutableStateOf(false) }
+    val tools = remember { ToolState() }
+    val zoom = remember { ZoomState() }
+    var background by remember { mutableStateOf(PreviewBackground.CHECKER_LIGHT) }
+    var compare by remember { mutableStateOf(false) }
+    val s = ui.doc.settings
+
+    LaunchedEffect(ui.message) {
+        ui.message?.let { snackbar.showSnackbar(it); vm.clearMessage() }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Edit", fontSize = 18.sp) },
+                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
+                actions = {
+                    IconButton(onClick = vm::undo, enabled = ui.canUndo) { Icon(Icons.AutoMirrored.Filled.Undo, "Undo") }
+                    IconButton(onClick = vm::redo, enabled = ui.canRedo) { Icon(Icons.AutoMirrored.Filled.Redo, "Redo") }
+                    IconButton(onClick = { vm.prepareForShots(onAddShots) }) {
+                        Icon(Icons.Filled.AddAPhoto, "Add shots (remove glare, fix colors)")
+                    }
+                    ui.exportedUri?.let { uri ->
+                        IconButton(onClick = {
+                            val send = Intent(Intent.ACTION_SEND).apply {
+                                type = "image/png"
+                                putExtra(Intent.EXTRA_STREAM, uri)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            ctx.startActivity(Intent.createChooser(send, "Share sticker"))
+                        }) { Icon(Icons.Filled.Share, "Share") }
+                    }
+                    if (ui.exporting) {
+                        CircularProgressIndicator(Modifier.size(24.dp).padding(end = 4.dp))
+                    } else {
+                        IconButton(onClick = vm::export, enabled = ui.preview != null) { Icon(Icons.Filled.Save, "Save PNG") }
+                    }
+                },
+            )
+        },
+        snackbarHost = { SnackbarHost(snackbar) },
+    ) { pad ->
+        Column(Modifier.fillMaxSize().padding(pad)) {
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                EditorCanvas(
+                    ui, zoom, tools, toolActive = tab == SELECT_TAB, background = background,
+                    compare = compare, onOp = vm::addOp,
+                )
+                CanvasButtons(
+                    zoom = zoom, background = background, onBackground = { background = it },
+                    compare = compare, onCompare = { compare = it },
+                    modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
+                )
+                if (ui.processing || ui.preview == null) {
+                    CircularProgressIndicator(Modifier.align(Alignment.TopStart).padding(10.dp).size(20.dp), strokeWidth = 2.dp)
+                }
+            }
+
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp).height(34.dp)) {
+                RenderMode.entries.forEachIndexed { i, mode ->
+                    SegmentedButton(
+                        selected = s.mode == mode,
+                        onClick = { vm.edit { it.copy(settings = it.settings.copy(mode = mode)) } },
+                        shape = SegmentedButtonDefaults.itemShape(i, RenderMode.entries.size),
+                        icon = {},
+                    ) { Text(mode.label, maxLines = 1, fontSize = 12.sp) }
+                }
+            }
+            PrimaryScrollableTabRow(selectedTabIndex = tab, edgePadding = 4.dp, minTabWidth = 56.dp) {
+                TABS.forEachIndexed { i, t ->
+                    Tab(selected = tab == i, onClick = { tab = i }, text = { Text(t, fontSize = 13.sp) }, modifier = Modifier.height(38.dp))
+                }
+            }
+            Column(
+                Modifier.fillMaxWidth().heightIn(max = 236.dp).verticalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+            ) {
+                val set: (EditSettings.() -> EditSettings) -> Unit = { f -> vm.updateSettings { it.f() } }
+                val commit = vm::commit
+                when (tab) {
+                    SELECT_TAB -> SelectPanel(ui, tools, vm)
+                    1 -> {
+                        CompactSlider("Exposure", s.exposure, -2f..2f, DEFAULTS.exposure, { v -> set { copy(exposure = v) } }, commit)
+                        CompactSlider("Contrast", s.contrast, -1f..1f, DEFAULTS.contrast, { v -> set { copy(contrast = v) } }, commit)
+                        CompactSlider("Dark spots", s.shadows, -1f..1f, DEFAULTS.shadows, { v -> set { copy(shadows = v) } }, commit)
+                        CompactSlider("Highlights", s.highlights, -1f..1f, DEFAULTS.highlights, { v -> set { copy(highlights = v) } }, commit)
+                        CompactSlider("Paper white", s.paperFlatten, 0f..1f, DEFAULTS.paperFlatten, { v -> set { copy(paperFlatten = v) } }, commit)
+                    }
+                    2 -> {
+                        CompactSlider("Temperature", s.temperature, -1f..1f, DEFAULTS.temperature, { v -> set { copy(temperature = v) } }, commit)
+                        CompactSlider("Tint", s.tint, -1f..1f, DEFAULTS.tint, { v -> set { copy(tint = v) } }, commit)
+                        CompactSlider("Hue", s.hue, -180f..180f, DEFAULTS.hue, { v -> set { copy(hue = v) } }, commit, "%.0f°")
+                        CompactSlider("Saturation", s.saturation, -1f..1f, DEFAULTS.saturation, { v -> set { copy(saturation = v) } }, commit)
+                    }
+                    3 -> {
+                        CompactSlider("Ink threshold", s.inkThreshold, 0.05f..0.95f, DEFAULTS.inkThreshold, { v -> set { copy(inkThreshold = v) } }, commit)
+                        CompactSlider("Edge softness", s.inkSoftness, 0.005f..0.3f, DEFAULTS.inkSoftness, { v -> set { copy(inkSoftness = v) } }, commit)
+                        CompactSlider("Line smoothing", s.lineSmoothing, 0f..1f, DEFAULTS.lineSmoothing, { v -> set { copy(lineSmoothing = v) } }, commit)
+                        CompactToggle("Line art: transparent paper", s.lineArtTransparentPaper) { v ->
+                            vm.edit { it.copy(settings = it.settings.copy(lineArtTransparentPaper = v)) }
+                        }
+                        ColorRow("Ink color", s.inkColorArgb, INK_COLORS) { c -> vm.edit { it.copy(settings = it.settings.copy(inkColorArgb = c)) } }
+                    }
+                    4 -> {
+                        Text(
+                            "Mask defaults: used by the automatic cutout and by selection steps without their own " +
+                                "sensitivity. Tone / Color / Ink settings never change the mask.",
+                            fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        CompactSlider("Paper tolerance", s.paperTolerance, 0f..1f, DEFAULTS.paperTolerance, { v -> set { copy(paperTolerance = v) } }, commit)
+                        CompactSlider("Close gaps", s.gapClose, 0f..1f, DEFAULTS.gapClose, { v -> set { copy(gapClose = v) } }, commit)
+                        CompactSlider("Smooth edge", s.edgeSmooth, 0f..1f, DEFAULTS.edgeSmooth, { v -> set { copy(edgeSmooth = v) } }, commit)
+                        CompactSlider("Remove specks", s.minSpeck, 0f..1f, DEFAULTS.minSpeck, { v -> set { copy(minSpeck = v) } }, commit)
+                        CompactToggle("Keep enclosed paper (fill holes)", s.fillHoles) { v ->
+                            vm.edit { it.copy(settings = it.settings.copy(fillHoles = v)) }
+                        }
+                    }
+                    5 -> {
+                        CompactSlider("Border width", s.borderWidth, 0f..1f, DEFAULTS.borderWidth, { v -> set { copy(borderWidth = v) } }, commit)
+                        CompactSlider("Fill slits", s.borderBridge, 0f..1f, DEFAULTS.borderBridge, { v -> set { copy(borderBridge = v) } }, commit)
+                        CompactToggle("Fill inside (holes, enclosed gaps)", s.borderFillInside) { v ->
+                            vm.edit { it.copy(settings = it.settings.copy(borderFillInside = v)) }
+                        }
+                        ColorRow("Border color", s.borderColorArgb, BORDER_COLORS) { c -> vm.edit { it.copy(settings = it.settings.copy(borderColorArgb = c)) } }
+                    }
+                    6 -> {
+                        OutlinedButton(onClick = { savePresetDialog = true }, modifier = Modifier.fillMaxWidth().height(36.dp)) {
+                            Text("Save current settings as preset", fontSize = 13.sp)
+                        }
+                        presets.forEach { p ->
+                            Row(
+                                Modifier.fillMaxWidth().height(40.dp).clickable { vm.applyPreset(p) },
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(p.name, fontSize = 13.sp)
+                                    Text((if (p.builtIn) "Built-in · " else "") + p.settings.mode.label, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                if (!p.builtIn) IconButton(onClick = { vm.deletePreset(p.name) }) { Icon(Icons.Filled.Delete, "Delete preset", Modifier.size(18.dp)) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (savePresetDialog) {
+        var presetName by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { savePresetDialog = false },
+            title = { Text("Save preset") },
+            text = { OutlinedTextField(presetName, { presetName = it }, label = { Text("Name") }, singleLine = true) },
+            confirmButton = {
+                TextButton(onClick = { vm.savePreset(presetName); savePresetDialog = false }, enabled = presetName.isNotBlank()) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { savePresetDialog = false }) { Text("Cancel") } },
+        )
+    }
+}
+
+@Composable
+private fun SelectPanel(ui: EditorViewModel.Ui, tools: ToolState, vm: EditorViewModel) {
+    val s = ui.doc.settings
+    ChipRow {
+        SelectMode.entries.forEach { m -> SmallChip(m.label, tools.mode == m) { tools.mode = m } }
+    }
+    ChipRow {
+        SelectTool.entries.filter { it.isPointerTool }.forEach { t ->
+            SmallChip(t.label, tools.tool == t) {
+                tools.tool = t
+                tools.polygon.clear()
+            }
+        }
+    }
+    when (tools.tool) {
+        SelectTool.BRUSH -> {
+            ChipRow { BrushKind.entries.forEach { k -> SmallChip(k.label, tools.brush == k) { tools.brush = k } } }
+            CompactSlider("Brush size", tools.radius * 100f, 0.3f..8f, 1.5f, { tools.radius = it / 100f }, {}, "%.1f")
+        }
+        SelectTool.LASSO, SelectTool.POLYGON -> {
+            CompactToggle("Smart: keep only the drawing inside", tools.smart) { tools.smart = it }
+            if (tools.tool == SelectTool.POLYGON && tools.polygon.isNotEmpty()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            if (tools.polygon.size >= 3) vm.addOp(tools.op(tools.polygon.toList()))
+                            tools.polygon.clear()
+                        },
+                        enabled = tools.polygon.size >= 3, modifier = Modifier.height(34.dp),
+                    ) { Text("Close shape", fontSize = 12.sp) }
+                    TextButton(onClick = { tools.polygon.clear() }, modifier = Modifier.height(34.dp)) { Text("Cancel", fontSize = 12.sp) }
+                }
+            }
+        }
+        SelectTool.AUTO, SelectTool.CLEANUP -> Unit
+    }
+    Text(
+        when (tools.tool) {
+            SelectTool.AUTO -> "Tap a drawing to select it (outline + inside). A + marks the tap; adjust it below."
+            SelectTool.CLEANUP -> ""
+            SelectTool.LASSO -> "Draw a loop around the area. Two fingers pan and zoom."
+            SelectTool.POLYGON -> "Tap corners; tap the first corner again to close."
+            SelectTool.BRUSH -> when (tools.brush) {
+                BrushKind.PAINT -> "Paint the selection directly."
+                BrushKind.ELEMENT -> "Brush over lines, dots or strokes to add/remove them whole."
+                BrushKind.PAPER -> "Brush over white areas: enclosed paper is toggled whole, ink stays untouched."
+                BrushKind.REFINE -> "Fine-tune edges: only paper under the brush changes, pixel by pixel; reaches narrow corners."
+            }
+        },
+        fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(vertical = 2.dp),
+    )
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(
+            onClick = { vm.addOp(SelectionOp(SelectTool.CLEANUP, SelectMode.ADD, emptyList())) },
+            modifier = Modifier.height(34.dp),
+        ) {
+            Icon(Icons.Filled.CleaningServices, null, Modifier.size(16.dp))
+            Text(" Outline cleanup", fontSize = 12.sp)
+        }
+        Text(
+            "For art with black outlines: removes color splats outside the outline and narrow paper gaps.",
+            fontSize = 10.sp, lineHeight = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f),
+        )
+    }
+    LastStepPanel(ui, vm)
+    CompactToggle("Show removed area in red", ui.maskView, vm::setMaskView)
+    CompactToggle("Start from automatic cutout", s.cutout) { v -> vm.edit { it.copy(settings = it.settings.copy(cutout = v)) } }
+    TextButton(onClick = vm::clearSelection, enabled = ui.doc.ops.isNotEmpty(), modifier = Modifier.height(34.dp)) {
+        Text("Reset selection edits (${ui.doc.ops.size})", fontSize = 12.sp)
+    }
+}
+
+/**
+ * Sensitivity of the most recent selection step (tap, smart lasso, element / white space /
+ * refine brush, outline cleanup), independent of the Cutout tab and of all look settings.
+ */
+@Composable
+private fun LastStepPanel(ui: EditorViewModel.Ui, vm: EditorViewModel) {
+    val last = ui.doc.ops.lastOrNull() ?: return
+    if (!last.isAdjustable) return
+    val s = ui.doc.settings
+    val name = when (last.tool) {
+        SelectTool.BRUSH -> "Brush · ${last.brush.label}"
+        else -> last.tool.label
+    }
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f),
+        shape = RoundedCornerShape(8.dp),
+        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+    ) {
+        Column(Modifier.padding(horizontal = 8.dp, vertical = 2.dp)) {
+            Text("Adjust last step: $name (${last.mode.label})", fontSize = 11.sp, fontWeight = FontWeight.Medium)
+            val defSens = 1f - s.paperTolerance
+            CompactSlider(
+                "Sensitivity", 1f - last.effectiveTolerance(s.paperTolerance), 0f..1f, defSens,
+                onChange = { v ->
+                    vm.adjustLastOp { it.copy(tolerance = if (abs(v - defSens) < 1e-3f) null else 1f - v) }
+                },
+                onCommit = vm::commit,
+            )
+            val defGap = last.copy(gapClose = null).effectiveGapClose(s.gapClose)
+            CompactSlider(
+                "Close gaps", last.effectiveGapClose(s.gapClose), 0f..1f, defGap,
+                onChange = { v ->
+                    vm.adjustLastOp { it.copy(gapClose = if (abs(v - defGap) < 1e-3f) null else v) }
+                },
+                onCommit = vm::commit,
+            )
+        }
+    }
+}
+
+/** Preview with background, zoom/pan and the selection tools. */
+@Composable
+private fun EditorCanvas(
+    ui: EditorViewModel.Ui,
+    zoom: ZoomState,
+    tools: ToolState,
+    toolActive: Boolean,
+    background: PreviewBackground,
+    compare: Boolean,
+    onOp: (SelectionOp) -> Unit,
+) {
+    var size by remember { mutableStateOf(IntSize.Zero) }
+    val image = remember(ui.preview) { ui.preview?.asImageBitmap() }
+    val originalImage = remember(ui.original) { ui.original?.asImageBitmap() }
+    val compareState = remember { CompareState() }
+    val density = LocalDensity.current.density
+    val phase by stripePhase(background == PreviewBackground.STRIPES)
+    val closeRadiusPx = 28f * LocalDensity.current.density
+    fun display(): Rect = zoom.display(fitRect(size, ui.imageW, ui.imageH))
+    val modeColor = when (tools.mode) {
+        SelectMode.NEW -> Color(0xFF2962FF)
+        SelectMode.ADD -> Color(0xFF00C853)
+        SelectMode.SUBTRACT -> Color(0xFFFF1744)
+    }
+
+    Box(Modifier.fillMaxSize().clipToBounds()) {
+    Canvas(
+        Modifier.fillMaxSize().clipToBounds()
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .onSizeChanged { size = it }
+            .zoomAndTools(
+                zoom = zoom,
+                toolActive = toolActive && ui.imageW > 0,
+                onStart = { p ->
+                    if (tools.tool == SelectTool.LASSO || tools.tool == SelectTool.BRUSH) {
+                        tools.stroke.clear()
+                        tools.stroke += display().toNormalized(p)
+                    }
+                },
+                onMove = { p ->
+                    if (tools.tool == SelectTool.LASSO || tools.tool == SelectTool.BRUSH) {
+                        val d = display()
+                        val last = tools.stroke.lastOrNull()
+                        if (last == null || (d.fromNormalized(last) - p).getDistance() > 3f) tools.stroke += d.toNormalized(p)
+                    }
+                },
+                onEnd = { isTap, at ->
+                    val d = display()
+                    val n = d.toNormalized(at)
+                    when (tools.tool) {
+                        SelectTool.AUTO -> if (isTap) onOp(tools.op(listOf(n)))
+                        SelectTool.LASSO -> if (!isTap && tools.stroke.size >= 3) onOp(tools.op(tools.stroke.toList()))
+                        SelectTool.BRUSH -> if (tools.stroke.isNotEmpty()) onOp(tools.op(tools.stroke.toList()))
+                        SelectTool.POLYGON -> {
+                            val first = tools.polygon.firstOrNull()
+                            if (first != null && tools.polygon.size >= 3 && (d.fromNormalized(first) - at).getDistance() < closeRadiusPx) {
+                                onOp(tools.op(tools.polygon.toList()))
+                                tools.polygon.clear()
+                            } else {
+                                tools.polygon += n
+                            }
+                        }
+                        SelectTool.CLEANUP -> Unit
+                    }
+                    tools.stroke.clear()
+                },
+                onCancel = { tools.stroke.clear() },
+            ),
+    ) {
+        if (image == null || ui.imageW == 0) return@Canvas
+        val d = zoom.display(fitRect(size, ui.imageW, ui.imageH))
+        val orig = originalImage
+        val drawAfter: DrawScope.() -> Unit = {
+            if (!ui.maskView) drawPreviewBackground(d, background, phase)
+            drawImage(
+                image,
+                dstOffset = IntOffset(d.left.toInt(), d.top.toInt()),
+                dstSize = IntSize(d.width.toInt(), d.height.toInt()),
+            )
+        }
+        if (compare && orig != null) drawCompare(compareState, d, orig, drawAfter) else drawAfter()
+        drawToolOverlay(d, tools, modeColor, ui.imageW, ui.imageH)
+        // "+" on the last tap, while its sensitivity can be adjusted
+        val last = ui.doc.ops.lastOrNull()
+        if (toolActive && last?.tool == SelectTool.AUTO && last.points.size >= 2) {
+            val c = d.fromNormalized(Offset(last.points[0], last.points[1]))
+            val a = 11f * density
+            for ((col, wdt) in listOf(Color.White to 5f * density, modeColor to 2.5f * density)) {
+                drawLine(col, Offset(c.x - a, c.y), Offset(c.x + a, c.y), wdt, StrokeCap.Round)
+                drawLine(col, Offset(c.x, c.y - a), Offset(c.x, c.y + a), wdt, StrokeCap.Round)
+            }
+        }
+    }
+    if (compare && originalImage != null && ui.imageW > 0 && size.width > 0) {
+        CompareHandle(compareState, size.width, { display() })
+    }
+    }
+}
+
+private fun DrawScope.drawToolOverlay(d: Rect, tools: ToolState, color: Color, imgW: Int, imgH: Int) {
+    if (tools.stroke.size >= 2 || (tools.tool == SelectTool.BRUSH && tools.stroke.isNotEmpty())) {
+        val path = Path().apply {
+            tools.stroke.forEachIndexed { i, n ->
+                val p = d.fromNormalized(n)
+                if (i == 0) moveTo(p.x, p.y) else lineTo(p.x, p.y)
+            }
+        }
+        if (tools.tool == SelectTool.BRUSH) {
+            val widthPx = 2f * tools.radius * min(imgW, imgH) * (d.width / imgW)
+            if (tools.stroke.size == 1) {
+                drawCircle(color.copy(alpha = 0.45f), widthPx / 2, d.fromNormalized(tools.stroke[0]))
+            } else {
+                drawPath(path, color.copy(alpha = 0.45f), style = Stroke(widthPx, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            }
+        } else {
+            drawPath(path, Color.White, style = Stroke(4f))
+            drawPath(path, color, style = Stroke(2.5f))
+        }
+    }
+    if (tools.polygon.isNotEmpty()) {
+        val pts = tools.polygon.map { d.fromNormalized(it) }
+        val path = Path().apply {
+            pts.forEachIndexed { i, p -> if (i == 0) moveTo(p.x, p.y) else lineTo(p.x, p.y) }
+        }
+        drawPath(path, Color.White, style = Stroke(4f))
+        drawPath(path, color, style = Stroke(2.5f))
+        if (pts.size >= 3) {
+            drawLine(color, pts.last(), pts.first(), strokeWidth = 2f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f)))
+        }
+        pts.forEachIndexed { i, p ->
+            drawCircle(Color.White, if (i == 0) 9f else 6f, p)
+            drawCircle(color, if (i == 0) 7f else 4f, p)
+        }
+    }
+}
+
+@Composable
+private fun CanvasButtons(
+    zoom: ZoomState,
+    background: PreviewBackground,
+    onBackground: (PreviewBackground) -> Unit,
+    compare: Boolean,
+    onCompare: (Boolean) -> Unit,
+    modifier: Modifier,
+) {
+    var menu by remember { mutableStateOf(false) }
+    Row(modifier, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        FilledTonalIconToggleButton(checked = compare, onCheckedChange = onCompare, modifier = Modifier.size(36.dp)) {
+            Icon(Icons.Filled.Compare, "Compare before / after", Modifier.size(20.dp))
+        }
+        if (zoom.isZoomed) {
+            FilledTonalIconButton(onClick = zoom::reset, modifier = Modifier.size(36.dp)) {
+                Icon(Icons.Filled.FitScreen, "Fit to screen", Modifier.size(20.dp))
+            }
+        }
+        Box {
+            FilledTonalIconButton(onClick = { menu = true }, modifier = Modifier.size(36.dp)) {
+                Icon(Icons.Filled.Wallpaper, "Background", Modifier.size(20.dp))
+            }
+            DropdownMenu(menu, { menu = false }) {
+                PreviewBackground.entries.forEach { b ->
+                    DropdownMenuItem(
+                        text = { Text((if (b == background) "✓ " else "    ") + b.label, fontSize = 13.sp) },
+                        onClick = { onBackground(b); menu = false },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChipRow(content: @Composable () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) { content() }
+}
+
+@Composable
+private fun SmallChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    FilterChip(selected = selected, onClick = onClick, label = { Text(label, fontSize = 12.sp) }, modifier = Modifier.height(30.dp))
+}
+
+@Composable
+private fun ColorRow(label: String, selected: Int, colors: List<Color>, onPick: (Int) -> Unit) {
+    Row(Modifier.fillMaxWidth().height(36.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.width(104.dp), fontSize = 12.sp)
+        colors.forEach { c ->
+            val argb = c.toArgb()
+            Box(
+                Modifier.padding(3.dp).size(24.dp)
+                    .background(c, CircleShape)
+                    .border(
+                        if (argb == selected) 3.dp else 1.dp,
+                        if (argb == selected) MaterialTheme.colorScheme.primary else Color.Gray,
+                        CircleShape,
+                    )
+                    .clickable { onPick(argb) },
+            )
+        }
+    }
+}
+
+private val BORDER_COLORS = listOf(Color.White, Color.Black, Color(0xFFFFF3C4), Color(0xFFFFD1DC), Color(0xFFCDEBFF))
+private val INK_COLORS = listOf(Color.Black, Color(0xFF1B2A49), Color(0xFF3E2723), Color(0xFF4A148C), Color.White)
