@@ -138,6 +138,12 @@ class UndistortCache {
     private var maps: Pair<Mat, Mat>? = null
 
     @Synchronized
+    fun release() {
+        maps?.let { it.first.release(); it.second.release() }
+        maps = null; key = null
+    }
+
+    @Synchronized
     fun mapsFor(lens: LensCalibration, w: Int, h: Int): Pair<Mat, Mat> {
         val k = Triple(lens, w, h)
         maps?.let { if (key == k) return it }

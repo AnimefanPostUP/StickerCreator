@@ -87,6 +87,10 @@ fun CropPane(
     busy: Boolean,
     onApply: (turns: Int, rect: CropRect) -> Unit,
     onSkip: () -> Unit,
+    title: String = "Crop",
+    applyLabel: String = "Apply",
+    skipLabel: String = "Skip",
+    allowRotate: Boolean = true,
 ) {
     val preview = remember(bitmap) { BitmapIO.scaleToMax(bitmap, 1600) }
     var turns by remember { mutableIntStateOf(0) }
@@ -105,7 +109,7 @@ fun CropPane(
 
     Column(Modifier.fillMaxSize().background(Color.Black).statusBarsPadding().navigationBarsPadding()) {
         Text(
-            "Crop",
+            title,
             style = MaterialTheme.typography.titleMedium,
             color = Color.White,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
@@ -230,11 +234,13 @@ fun CropPane(
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClick = { turns = (turns + 3) % 4; crop = crop.rotatedCcw() }) {
-                Icon(Icons.AutoMirrored.Filled.RotateLeft, "Rotate left", tint = Color.White)
-            }
-            IconButton(onClick = { turns = (turns + 1) % 4; crop = crop.rotatedCw() }) {
-                Icon(Icons.AutoMirrored.Filled.RotateRight, "Rotate right", tint = Color.White)
+            if (allowRotate) {
+                IconButton(onClick = { turns = (turns + 3) % 4; crop = crop.rotatedCcw() }) {
+                    Icon(Icons.AutoMirrored.Filled.RotateLeft, "Rotate left", tint = Color.White)
+                }
+                IconButton(onClick = { turns = (turns + 1) % 4; crop = crop.rotatedCw() }) {
+                    Icon(Icons.AutoMirrored.Filled.RotateRight, "Rotate right", tint = Color.White)
+                }
             }
             IconButton(
                 enabled = suggestion != null,
@@ -251,8 +257,8 @@ fun CropPane(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            OutlinedButton(onClick = onSkip, enabled = !busy, modifier = Modifier.weight(1f)) { Text("Skip") }
-            Button(onClick = { onApply(turns, crop) }, enabled = !busy, modifier = Modifier.weight(1f)) { Text("Apply") }
+            OutlinedButton(onClick = onSkip, enabled = !busy, modifier = Modifier.weight(1f)) { Text(skipLabel) }
+            Button(onClick = { onApply(turns, crop) }, enabled = !busy, modifier = Modifier.weight(1f)) { Text(applyLabel) }
         }
     }
 }

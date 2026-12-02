@@ -237,19 +237,22 @@ object Segmentation {
         /**
          * Cleanup brush: a gentle, local outline cleanup. Only removes, only inside [stroke]:
          *  - selected non-outline pixels under the brush that connect to the already transparent
-         *    area *without crossing a (gap-bridged) dark outline* and *without leaving the stroke*
+         *    area *without crossing a (gap-bridged) outline* and *without leaving the stroke*
          *    -> color splats / paper outside the outline go, but a leak through an outline gap can
-         *    never run off into the drawing's interior;
-         *  - narrow raw-paper slivers (judged on the whole image, so the brush edge does not make
-         *    wide areas look narrow) that touch the transparent area, within the stroke.
+         *    never run off into the drawing's interior. Very dark colored lines (brown, dark blue)
+         *    count as outline too;
+         *  - narrow raw-paper slivers (judged on the whole image) that lie *between* outline parts
+         *    (close to dark lines) and touch the transparent area;
+         *  - finally small bites along the new edge are filled back (closing), so the edge stays
+         *    smooth instead of dented.
          * Dark strokes are never removed.
          */
         fun brushCleanup(cur: Mat, stroke: Mat): Mat {
-            val dark = darkMask(flat, p.tolerance)
+            val dark = darkMask(flat, p.tolerance, anyHueBelow = 0.38)
             val closed = if (p.gapRadius >= 1f) closeByDistance(dark, p.gapRadius) else dark.clone()
             val notCur = Mat(); Core.bitwise_not(cur, notCur)
 
-            // 1. splats: flood from the transparent area through stroke ∖ outline
+            // 1. splats: flood from the transparent area through stroke minus outline
             val passable = Mat()
             Core.bitwise_not(closed, passable)
             Core.bitwise_and(passable, stroke, passable)
@@ -259,20 +262,39 @@ object Segmentation {
             // 2. narrow raw-paper slivers between outline parts
             val rawPaper = Mat(); Core.bitwise_not(rawInk, rawPaper)
             val cand = Mat(); Core.bitwise_and(rawPaper, cur, cand)
-            val rn = max(2.0, p.gapRadius * 0.5)
+            val rn = max(1.5, p.gapRadius * 0.3)
             val k = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(2 * rn + 1, 2 * rn + 1))
             val wide = Mat()
             Imgproc.morphologyEx(cand, wide, Imgproc.MORPH_OPEN, k)
             k.release()
             Core.subtract(cand, wide, cand)          // narrow paper only
+            // ...and only right next to dark lines (a real gap between outline parts)
+            val notDark = Mat(); Core.bitwise_not(dark, notDark)
+            val dist = Mat()
+            Imgproc.distanceTransform(notDark, dist, Imgproc.DIST_L2, 3)
+            val nearDark = Mat()
+            Imgproc.threshold(dist, nearDark, rn * 2.0, 255.0, Imgproc.THRESH_BINARY_INV)
+            nearDark.convertTo(nearDark, CvType.CV_8UC1)
+            Core.bitwise_and(cand, nearDark, cand)
             Core.bitwise_and(cand, stroke, cand)
             val slivers = reachedFrom(notCur, cand)
             Core.bitwise_or(remove, slivers, remove)
-
             Core.subtract(remove, dark, remove)
+
             val out = Mat()
             Core.subtract(cur, remove, out)
-            listOf(dark, closed, notCur, passable, rawPaper, cand, wide, slivers, remove).forEach { it.release() }
+
+            // 3. fill back small bites: closing of the result, only where something was removed
+            val rc = max(2.0, min(w, h) * 0.005)
+            val kc = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(2 * rc + 1, 2 * rc + 1))
+            val smooth = Mat()
+            Imgproc.morphologyEx(out, smooth, Imgproc.MORPH_CLOSE, kc)
+            kc.release()
+            Core.bitwise_and(smooth, remove, smooth)
+            Core.bitwise_or(out, smooth, out)
+
+            listOf(dark, closed, notCur, passable, rawPaper, cand, wide, notDark, dist, nearDark, slivers, remove, smooth)
+                .forEach { it.release() }
             return out
         }
 
@@ -376,8 +398,11 @@ object Segmentation {
         return closed
     }
 
-    /** 255 where the flattened image is a neutral dark stroke (black / gray marker), not colorful ink. */
-    fun darkMask(flatLin: Mat, tolerance: Float): Mat {
+    /**
+     * 255 where the flattened image is a neutral dark stroke (black / gray marker), not colorful ink.
+     * With [anyHueBelow] > 0, pixels darker than that (luma 0..1) count regardless of their color.
+     */
+    fun darkMask(flatLin: Mat, tolerance: Float, anyHueBelow: Double = 0.0): Mat {
         val g = Mat()
         Core.min(flatLin, Scalar(1.0, 1.0, 1.0), g)
         Core.max(g, Scalar(0.0, 0.0, 0.0), g)
@@ -399,6 +424,13 @@ object Segmentation {
         Core.multiply(mx, Scalar(0.30), mx)
         val neutral = Mat(); Core.compare(diff, mx, neutral, Core.CMP_LT)
         Core.bitwise_and(out, neutral, out)
+        if (anyHueBelow > 0.0) {
+            // very dark lines count whatever their hue (dark brown / blue outlines)
+            val deep = Mat()
+            Core.compare(gray, Scalar(anyHueBelow), deep, Core.CMP_LT)
+            Core.bitwise_or(out, deep, out)
+            deep.release()
+        }
         listOf(gray, mx, mn, diff, neutral).forEach { it.release() }
         return out
     }

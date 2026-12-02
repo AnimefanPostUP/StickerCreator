@@ -1,6 +1,15 @@
 package com.subspace.stickercreator.ui.burst
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Canvas
+import androidx.compose.material3.Switch
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
+import com.subspace.stickercreator.scan.Project
+import com.subspace.stickercreator.ui.common.CropPane
+import com.subspace.stickercreator.ui.common.CropRect
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -69,29 +78,67 @@ fun BurstScreen(onDone: (projectId: String) -> Unit, onBack: () -> Unit, vm: Bur
     LaunchedEffect(ui.phase, ui.projectId) {
         if (ui.phase == BurstViewModel.Phase.DONE) ui.projectId?.let(onDone)
     }
-    val working = ui.phase == BurstViewModel.Phase.CAPTURING || ui.phase == BurstViewModel.Phase.PROCESSING
+    val working = ui.phase == BurstViewModel.Phase.TARGET || ui.phase == BurstViewModel.Phase.CAPTURING ||
+        ui.phase == BurstViewModel.Phase.PROCESSING
     BackHandler(enabled = working) { /* finish first; the burst is quick */ }
+    // After the target shot: back = start over instead of leaving the screen
+    BackHandler(enabled = ui.phase == BurstViewModel.Phase.ADJUST || ui.phase == BurstViewModel.Phase.AIM) { vm.reset() }
 
     CameraPermissionGate {
+        val preview = ui.targetPreview
+        if (ui.phase == BurstViewModel.Phase.ADJUST && preview != null) {
+            CropPane(
+                bitmap = preview,
+                busy = false,
+                onApply = { _, rect -> vm.confirmBox(rect) },
+                onSkip = { vm.confirmBox(CropRect.FULL) },
+                title = "Target box: only this area is processed",
+                applyLabel = "Use box",
+                skipLabel = "Whole image",
+                allowRotate = false,
+            )
+            return@CameraPermissionGate
+        }
         Box(Modifier.fillMaxSize().background(Color.Black)) {
             if (ui.phase != BurstViewModel.Phase.PROCESSING) {
                 CameraView(Modifier.fillMaxSize(), highQuality = false) { rig = it }
             }
+            // target box over the preview (preview is FIT_CENTER, same aspect as the photos)
+            val box = ui.box
+            if (box != null && (ui.phase == BurstViewModel.Phase.AIM || ui.phase == BurstViewModel.Phase.CAPTURING)) {
+                Canvas(Modifier.fillMaxSize()) {
+                    val vw = size.width; val vh = size.height
+                    val iw = if (vw / vh > ui.aspect) vh * ui.aspect else vw
+                    val ih = if (vw / vh > ui.aspect) vh else vw / ui.aspect
+                    val ox = (vw - iw) / 2; val oy = (vh - ih) / 2
+                    val tl = Offset(ox + box.l * iw, oy + box.t * ih)
+                    val sz = Size((box.r - box.l) * iw, (box.b - box.t) * ih)
+                    drawRect(Color.Black.copy(alpha = 0.5f), tl, sz, style = Stroke(5f * density))
+                    drawRect(Color(0xFF7CFFB2), tl, sz, style = Stroke(2.5f * density))
+                }
+            }
 
             Column(Modifier.statusBarsPadding().padding(8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = onBack, enabled = !working) { Icon(Icons.Filled.Close, "Cancel", tint = Color.White) }
+                    IconButton(
+                        onClick = { if (ui.phase == BurstViewModel.Phase.AIM) vm.reset() else onBack() },
+                        enabled = !working,
+                    ) { Icon(Icons.Filled.Close, "Cancel", tint = Color.White) }
                     Text("Detail burst", color = Color.White, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                     StabilityBadge(motion.score, motion.isStable)
                 }
                 Text(
-                    "Fill the frame with the drawing and hold the phone as still as you can. The tiny natural " +
-                        "shake between frames is what adds detail; blurry frames are skipped. Glare is removed " +
-                        "afterwards with \"Remove glare\".",
+                    if (ui.phase == BurstViewModel.Phase.AIM) ui.message
+                    else "Fill the frame with the drawing and hold still. The first shot outlines the drawing; " +
+                        "only that area is processed, which makes the burst much faster. Blurry frames are skipped; " +
+                        "glare is removed afterwards with \"Remove glare\".",
                     color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 12.dp),
                 )
                 if (ui.phase == BurstViewModel.Phase.READY) {
-                    Row(Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        Modifier.padding(start = 12.dp, end = 12.dp, top = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Text("Frames", color = Color.White, fontSize = 12.sp)
                         val chipColors = FilterChipDefaults.filterChipColors(containerColor = Color.Black.copy(alpha = 0.5f), labelColor = Color.White)
                         for (n in BurstViewModel.PRESETS) {
@@ -108,6 +155,31 @@ fun BurstScreen(onDone: (projectId: String) -> Unit, onBack: () -> Unit, vm: Bur
                             colors = chipColors,
                         )
                     }
+                    Row(
+                        Modifier.padding(horizontal = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Upscale", color = Color.White, fontSize = 12.sp)
+                        val chipColors = FilterChipDefaults.filterChipColors(containerColor = Color.Black.copy(alpha = 0.5f), labelColor = Color.White)
+                        for (n in 2..4) {
+                            FilterChip(
+                                selected = ui.upscale == n, onClick = { vm.setUpscale(n) },
+                                label = { Text("x$n", fontSize = 12.sp) },
+                                colors = chipColors,
+                            )
+                        }
+                    }
+                    if (ui.upscale > 2) {
+                        Text(
+                            "x${ui.upscale} needs more frames to add real detail (about ${ui.upscale * ui.upscale * 2}+); " +
+                                "the result is limited to ${Project.BURST_MAX} px.",
+                            color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp, modifier = Modifier.padding(horizontal = 12.dp),
+                        )
+                    }
+                    Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Adjust box first", color = Color.White, fontSize = 12.sp)
+                        Switch(ui.manualBox, vm::setManualBox, Modifier.scale(0.7f))
+                    }
                 }
                 if (customDialog) {
                     var text by remember { mutableStateOf(ui.count.toString()) }
@@ -122,7 +194,7 @@ fun BurstScreen(onDone: (projectId: String) -> Unit, onBack: () -> Unit, vm: Bur
                                 singleLine = true,
                                 isError = !valid,
                                 supportingText = {
-                                    Text("${BurstViewModel.MIN_COUNT}–${BurstViewModel.MAX_COUNT}. More frames: more detail and less noise, but slower.")
+                                    Text("${BurstViewModel.MIN_COUNT}–${BurstViewModel.MAX_COUNT}, including the target shot. More frames: more detail and less noise, but slower.")
                                 },
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             )
@@ -157,19 +229,23 @@ fun BurstScreen(onDone: (projectId: String) -> Unit, onBack: () -> Unit, vm: Bur
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        if (ui.phase == BurstViewModel.Phase.CAPTURING) {
-                            Text("Frame ${ui.captured} / ${ui.count} – hold still", color = Color.White)
-                            LinearProgressIndicator(progress = { ui.progress }, modifier = Modifier.width(220.dp))
+                        when (ui.phase) {
+                            BurstViewModel.Phase.TARGET -> Text("Target shot – hold still", color = Color.White)
+                            BurstViewModel.Phase.CAPTURING -> {
+                                Text("Frame ${ui.captured} / ${ui.count} · merged ${ui.merged} – hold still", color = Color.White)
+                                LinearProgressIndicator(progress = { ui.progress }, modifier = Modifier.width(220.dp))
+                            }
+                            else -> Unit
                         }
                         if (ui.phase == BurstViewModel.Phase.FAILED) {
                             Button(onClick = vm::reset) { Text("Try again") }
                         } else {
                             LargeFloatingActionButton(onClick = {
                                 val r = rig ?: return@LargeFloatingActionButton
-                                vm.start(r) { monitor.state.value }
+                                vm.shoot(r) { monitor.state.value }
                             }) {
                                 if (working) CircularProgressIndicator(Modifier.size(32.dp))
-                                else Icon(Icons.Filled.BurstMode, "Start burst")
+                                else Icon(Icons.Filled.BurstMode, if (ui.phase == BurstViewModel.Phase.AIM) "Start burst" else "Target shot")
                             }
                         }
                     }

@@ -86,6 +86,63 @@ object Tracks {
     )
     val Saturation = gradient(0xFF8C8C8C, 0xFFFF1A1A)
 
+    /** A soft edge that gets crisper (with a light overshoot) to the right. */
+    val Sharpen = SliderTrack { s, _, _, _ ->
+        val n = 48
+        for (i in 0 until n) {
+            val f = i / (n - 1f)
+            val x0 = s.width * i / n
+            val cw = s.width / n + 1f
+            // upper half: dark | light step, its softness shrinking with f
+            val k = 2 + (f * 10).toInt()
+            for (j in 0 until k) {
+                val t = j / (k - 1f)
+                val v = (0.25f + 0.6f * t) + if (f > 0.5f && j == k - 1) 0.1f * (f - 0.5f) * 2 else 0f
+                drawRect(Color(v.coerceIn(0f, 1f), v.coerceIn(0f, 1f), v.coerceIn(0f, 1f)), Offset(x0, s.height * j / k), Size(cw, s.height / k + 1f))
+            }
+        }
+    }
+
+    /** Gray grain that fades out to the right. */
+    val Noise = SliderTrack { s, _, _, _ ->
+        drawRect(Color(0xFF9A9A9A), size = s)
+        var seed = 11
+        val c = 2.5f * density
+        var y = 0f
+        while (y < s.height) {
+            var x = 0f
+            while (x < s.width) {
+                seed = (seed * 1103515245 + 12345) and 0x7fffffff
+                val f = 1f - x / s.width
+                val v = 0.6f + ((seed % 1000) / 1000f - 0.5f) * 0.6f * f
+                drawRect(Color(v, v, v), Offset(x, y), Size(c, c))
+                x += c
+            }
+            y += c
+        }
+    }
+
+    /** Colored speckles that fade out to the right. */
+    val ColorNoise = SliderTrack { s, _, _, _ ->
+        drawRect(Color(0xFF9A9A9A), size = s)
+        var seed = 5
+        val c = 2.5f * density
+        var y = 0f
+        while (y < s.height) {
+            var x = 0f
+            while (x < s.width) {
+                val f = 1f - x / s.width
+                seed = (seed * 1103515245 + 12345) and 0x7fffffff
+                val r = ((seed % 1000) / 1000f - 0.5f) * f
+                seed = (seed * 1103515245 + 12345) and 0x7fffffff
+                val g = ((seed % 1000) / 1000f - 0.5f) * f
+                drawRect(Color((0.6f + r).coerceIn(0f, 1f), (0.6f + g).coerceIn(0f, 1f), (0.6f - r - g).coerceIn(0f, 1f)), Offset(x, y), Size(c, c))
+                x += c
+            }
+            y += c
+        }
+    }
+
     /** A rainbow that gets more finely stepped to the right (more colors). */
     val Levels = SliderTrack { s, _, _, _ ->
         val cols = listOf(0xFFE53935, 0xFFFB8C00, 0xFFFDD835, 0xFF43A047, 0xFF1E88E5, 0xFF8E24AA).map { Color(it) }

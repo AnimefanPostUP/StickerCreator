@@ -27,9 +27,11 @@ object PerspectiveCorrection {
      * @param img upright (portrait) image
      * @param gravity TYPE_GRAVITY vector in device coordinates (phone held in portrait)
      * @param focalPx focal length in pixels of [img]
+     * @param principal optical center in [img] coordinates (default: the image center; differs
+     *   when [img] is a crop of the camera image)
      * @return corrected image, or null if no correction was needed/possible
      */
-    fun rectify(img: Mat, gravity: FloatArray?, focalPx: Double, maxTiltDeg: Double = 55.0): Result? {
+    fun rectify(img: Mat, gravity: FloatArray?, focalPx: Double, maxTiltDeg: Double = 55.0, principal: Point? = null): Result? {
         val g = gravity ?: return null
         val n = sqrt((g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).toDouble())
         if (n < 1.0) return null
@@ -55,7 +57,7 @@ object PerspectiveCorrection {
 
         val w = img.cols().toDouble()
         val h = img.rows().toDouble()
-        val cx = w / 2; val cy = h / 2; val f = focalPx
+        val cx = principal?.x ?: (w / 2); val cy = principal?.y ?: (h / 2); val f = focalPx
         val k = doubleArrayOf(f, 0.0, cx, 0.0, f, cy, 0.0, 0.0, 1.0)
         val kInv = doubleArrayOf(1 / f, 0.0, -cx / f, 0.0, 1 / f, -cy / f, 0.0, 0.0, 1.0)
         var hm = mul(k, mul(r, kInv))

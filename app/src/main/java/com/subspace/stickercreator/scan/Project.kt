@@ -11,6 +11,7 @@ import org.opencv.android.Utils
 import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
+import org.opencv.core.Point
 import org.opencv.core.MatOfDouble
 import org.opencv.core.Scalar
 import org.opencv.core.Size
@@ -113,10 +114,17 @@ class Project private constructor(val dir: File, manifest: ProjectManifest) : Au
      * Detail burst result (upright, full resolution) -> lens is already handled by the caller;
      * applies the gravity angle correction and keeps up to [BURST_MAX] px.
      */
-    fun setReferenceFromBurst(img0: Mat, focalPx: Double, motion: MotionSnapshot, lens: LensCalibration, frames: Int): Outcome {
+    fun setReferenceFromBurst(
+        img0: Mat,
+        focalPx: Double,
+        motion: MotionSnapshot,
+        lens: LensCalibration,
+        frames: Int,
+        principal: Point? = null,
+    ): Outcome {
         var img = img0
         var tilt = 0f
-        PerspectiveCorrection.rectify(img, motion.gravity, focalPx)?.let {
+        PerspectiveCorrection.rectify(img, motion.gravity, focalPx, principal = principal)?.let {
             img.release(); img = it.image; tilt = it.tiltDeg
         }
         saveReference(img, lens, tilt, motion.rotation?.toList(), maxSize = BURST_MAX, burstFrames = frames)
@@ -462,7 +470,8 @@ class Project private constructor(val dir: File, manifest: ProjectManifest) : Au
         /** Working resolution (long edge) of single photos, imports and glare shots. */
         const val PROJECT_MAX = 2200
         /** Long edge of a detail burst result. */
-        const val BURST_MAX = 3600
+        /** Long side of burst results; matches the editor's export size (more would be dropped there). */
+        const val BURST_MAX = 4096
         private const val MANIFEST = "manifest.json"
         private const val REFERENCE = "reference.jpg"
         private const val DETAIL_CAP = 60.0

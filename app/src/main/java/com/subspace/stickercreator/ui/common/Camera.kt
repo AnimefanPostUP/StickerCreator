@@ -13,7 +13,18 @@ import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import android.graphics.ImageFormat
+import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.CaptureRequestOptions
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.SurfaceOrientedMeteringPointFactory
+import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
@@ -48,7 +59,12 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /** A bound back camera: the capture use case plus the lens model read from Camera2. */
-class CameraRig(val imageCapture: ImageCapture, val lens: LensCalibration, val executor: Executor)
+class CameraRig(
+    val imageCapture: ImageCapture,
+    val lens: LensCalibration,
+    val executor: Executor,
+    val camera: Camera? = null,
+)
 
 @Composable
 fun CameraPermissionGate(content: @Composable () -> Unit) {
@@ -114,8 +130,8 @@ private suspend fun bindBackCamera(ctx: Context, owner: LifecycleOwner, previewV
     val capture = builder.build()
     val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
     provider.unbindAll()
-    provider.bindToLifecycle(owner, selector, preview, capture)
-    return CameraRig(capture, lens, ContextCompat.getMainExecutor(ctx))
+    val camera = provider.bindToLifecycle(owner, selector, preview, capture)
+    return CameraRig(capture, lens, ContextCompat.getMainExecutor(ctx), camera)
 }
 
 /** Captures into memory. @return sensor-oriented bitmap and the clockwise rotation to make it upright. */
@@ -134,6 +150,91 @@ suspend fun CameraRig.captureBitmap(): Pair<Bitmap, Int> = suspendCancellableCor
 
         override fun onError(exception: ImageCaptureException) = cont.resumeWithException(exception)
     })
+}
+
+/**
+ * Captures and writes the camera's own JPEG bytes to [file] (no decode / re-encode: faster, and
+ * no second compression). The file is in sensor orientation; EXIF orientation must be ignored.
+ * @return the clockwise rotation that makes the image upright
+ */
+suspend fun CameraRig.captureJpeg(file: File): Int {
+    val (bytes, rot) = suspendCancellableCoroutine<Pair<ByteArray, Int>> { cont ->
+        imageCapture.takePicture(executor, object : ImageCapture.OnImageCapturedCallback() {
+            override fun onCaptureSuccess(image: ImageProxy) {
+                try {
+                    val bytes = if (image.format == ImageFormat.JPEG) {
+                        val buf = image.planes[0].buffer.duplicate()
+                        ByteArray(buf.remaining()).also { buf.get(it) }
+                    } else {
+                        val bmp = image.toBitmap()
+                        ByteArrayOutputStream().use { o ->
+                            bmp.compress(Bitmap.CompressFormat.JPEG, 95, o); bmp.recycle(); o.toByteArray()
+                        }
+                    }
+                    cont.resume(bytes to image.imageInfo.rotationDegrees)
+                } catch (e: Throwable) {
+                    cont.resumeWithException(e)
+                } finally {
+                    image.close()
+                }
+            }
+
+            override fun onError(exception: ImageCaptureException) = cont.resumeWithException(exception)
+        })
+    }
+    withContext(Dispatchers.IO) {
+        val tmp = File(file.parentFile, file.name + ".tmp")
+        tmp.writeBytes(bytes)
+        tmp.renameTo(file)
+    }
+    return rot
+}
+
+/**
+ * Focuses and meters on the upright normalized point ([nx], [ny]) and then locks focus,
+ * exposure and white balance, so all frames of a burst match (and no refocusing slows it down).
+ * Best effort: devices without a lock just keep auto mode.
+ */
+@OptIn(ExperimentalCamera2Interop::class)
+suspend fun CameraRig.lock3A(nx: Float, ny: Float, rotationDegrees: Int) {
+    val cam = camera ?: return
+    // ImageCapture's surface is sensor oriented: undo the upright rotation.
+    val (sx, sy) = when (((rotationDegrees % 360) + 360) % 360) {
+        90 -> ny to 1f - nx
+        180 -> 1f - nx to 1f - ny
+        270 -> 1f - ny to nx
+        else -> nx to ny
+    }
+    runCatching {
+        val point = SurfaceOrientedMeteringPointFactory(1f, 1f, imageCapture).createPoint(sx, sy)
+        val action = FocusMeteringAction.Builder(
+            point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE or FocusMeteringAction.FLAG_AWB,
+        ).disableAutoCancel().build()
+        withTimeoutOrNull(2000) { cam.cameraControl.startFocusAndMetering(action).await(executor) }
+    }
+    runCatching {
+        Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(
+            CaptureRequestOptions.Builder()
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, true)
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AWB_LOCK, true)
+                .build(),
+        )
+    }
+}
+
+/** Undoes [lock3A]. */
+@OptIn(ExperimentalCamera2Interop::class)
+fun CameraRig.unlock3A() {
+    val cam = camera ?: return
+    runCatching { Camera2CameraControl.from(cam.cameraControl).clearCaptureRequestOptions() }
+    runCatching { cam.cameraControl.cancelFocusAndMetering() }
+}
+
+private suspend fun <T> ListenableFuture<T>.await(executor: Executor): T = suspendCancellableCoroutine { cont ->
+    addListener({
+        runCatching { get() }.fold({ cont.resume(it) }, { cont.resumeWithException(it) })
+    }, executor)
+    cont.invokeOnCancellation { cancel(false) }
 }
 
 /** Captures to a JPEG file (EXIF orientation is written by CameraX). */

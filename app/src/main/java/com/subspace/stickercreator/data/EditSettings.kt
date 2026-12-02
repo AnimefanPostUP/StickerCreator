@@ -1,5 +1,6 @@
 package com.subspace.stickercreator.data
 
+import com.subspace.stickercreator.image.DetailEnhance
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -38,6 +39,15 @@ data class EditSettings(
     /** CPU: reduce to this many flat colors; 0 = off. */
     val colorLevels: Int = 0,
 
+    // --- Detail (CPU): sharpening, local contrast, noise reduction of the colors ---
+    val sharpenAmount: Float = 0f,     // 0..2
+    val sharpenRadius: Float = 1f,     // 0.5..3 (px at ~1400 px short side)
+    val sharpenMasking: Float = 0f,    // 0..1: 0 = sharpen everything, 1 = edges only
+    val clarity: Float = 0f,           // -1..1 large-scale local contrast
+    val texture: Float = 0f,           // -1..1 medium-scale detail
+    val denoiseLuma: Float = 0f,       // 0..1
+    val denoiseColor: Float = 0f,      // 0..1
+
     // --- Ink / line art (shader, except lineSmoothing) ---
     val inkThreshold: Float = 0.45f,   // luminance below which a pixel counts as ink
     val inkSoftness: Float = 0.08f,    // width of the soft threshold (anti-aliasing)
@@ -73,6 +83,18 @@ data class EditSettings(
         bridgePx = borderBridge * borderBridge * shortSide * 0.06f,
         minSpeckFraction = minSpeck * minSpeck * 0.002f,
         colorSmoothPx = colorSmooth * colorSmooth * shortSide * 0.03f,
+        detail = DetailEnhance.Params(
+            sharpenAmount = sharpenAmount,
+            sharpenSigma = (sharpenRadius * shortSide * 0.0007f).toDouble(),
+            sharpenMasking = sharpenMasking,
+            clarity = clarity,
+            claritySigma = (shortSide * 0.03f).toDouble(),
+            texture = texture,
+            textureSigma = (shortSide * 0.004f).toDouble(),
+            lumaNoise = denoiseLuma,
+            colorNoise = denoiseColor,
+            colorSigma = (0.5f + denoiseColor * shortSide * 0.004f).toDouble(),
+        ),
     )
 
     /** Key over everything that affects the CPU mask (the shader stage does not need it). */
@@ -87,4 +109,5 @@ data class PixelParams(
     val bridgePx: Float,
     val minSpeckFraction: Float,
     val colorSmoothPx: Float,
+    val detail: DetailEnhance.Params,
 )

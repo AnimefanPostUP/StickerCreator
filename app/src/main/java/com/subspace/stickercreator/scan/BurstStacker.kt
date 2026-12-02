@@ -1,141 +1,175 @@
 package com.subspace.stickercreator.scan
 
-import com.subspace.stickercreator.image.BitmapIO
-import com.subspace.stickercreator.image.LinearColor
+import android.util.Log
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
+import org.opencv.core.Point
+import org.opencv.core.Rect
 import org.opencv.core.Scalar
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * Detail burst: many hand-held frames of the same view -> one higher-resolution, low-noise image
  * (multi-frame super-resolution, "shift and add").
  *
  * Natural hand tremor shifts every frame by a fraction of a pixel, so together the frames sample
- * the drawing more finely than one frame can. Each frame is aligned onto a [scale]x upscaled
- * copy of the sharpest frame (homography + dense flow, see [FrameAligner]) and resampled *once*
- * from its original pixels onto that finer grid; the average of all of them recovers detail
- * between the sensor's pixels and removes noise. Blurry frames (motion) get a much lower weight
- * or are skipped. A very light unsharp mask compensates the resampling softness only.
+ * the drawing more finely than one frame can. Each frame is aligned onto an upscaled copy of the
+ * reference (homography + dense flow, see [FrameAligner]) and resampled *once* from its original
+ * pixels onto that finer grid; the weighted average recovers detail between the sensor's pixels
+ * and removes noise. Blurry frames get a lower weight or are skipped.
+ *
+ * Only the target [box] (the drawing, in the upright reference image) is processed: the reference
+ * is cut to it, and every frame is decoded only inside the box plus a [margin] for hand drift.
+ * Frames are added with [add] as soon as they are captured (from several coroutines at once),
+ * so most of the work is done while the burst is still being taken.
  */
-object BurstStacker {
+class BurstSession(
+    reference: Mat,
+    box: Rect,
+    private val loader: BoxFrameLoader,
+    maxSize: Int,
+    /** Requested upscaling (2..4); limited so the result's long side stays within [maxSize]. */
+    upscale: Int = 2,
+    /** Extra frame area around the box for hand drift, fraction of the image's long side. */
+    driftMargin: Double = 0.06,
+    workers: Int = 2,
+) : AutoCloseable {
 
-    class Result(val image: Mat, val focalPx: Double, val used: Int, val total: Int)
+    class Result(
+        val image: Mat,
+        /** Focal length in px of [image]. */
+        val focalPx: Double,
+        /** Optical center (center of the full camera image) in [image] coordinates. */
+        val principal: Point,
+        val used: Int,
+        val total: Int,
+        val blurry: Int,
+        val unmatched: Int,
+        /** Upscaling actually used. */
+        val scale: Double,
+    )
 
-    /**
-     * @param files JPEG frames in sensor orientation
-     * @param rotationDegrees clockwise rotation that makes them upright
-     * @param onProgress (step, total steps, message)
-     */
-    fun stack(
-        files: List<File>,
-        rotationDegrees: Int,
-        lens: LensCalibration,
-        maxSize: Int,
-        onProgress: (Int, Int, String) -> Unit,
-    ): Result {
-        require(files.isNotEmpty())
-        val undistort = UndistortCache()
-        val steps = files.size * 2
+    private val box = BoxFrameLoader.clamp(box, reference.cols(), reference.rows())
+    private val scale = min(upscale.toDouble(), maxSize.toDouble() / max(this.box.width, this.box.height)).coerceAtLeast(1.0)
 
-        // 1. sharpness of every frame (motion blur check)
-        val sharp = DoubleArray(files.size)
-        var focal = 0.0
-        files.forEachIndexed { i, f ->
-            onProgress(i, steps, "Checking frame ${i + 1}/${files.size}")
-            val (img, fp) = load(f, rotationDegrees, lens, undistort)
-            sharp[i] = Project.sharpness(img)
-            focal = fp
-            img.release()
-        }
-        val best = sharp.indices.maxBy { sharp[it] }
-        val maxSharp = sharp[best]
+    /** What each frame is decoded to: the box plus drift margin. */
+    private val frameRect: Rect
+    /** The box inside [frameRect] (assuming no drift; used for the sharpness check only). */
+    private val inner: Rect
 
-        // 2. reference = sharpest frame, upscaled
-        val (base, _) = load(files[best], rotationDegrees, lens, undistort)
-        val scale = min(2.0, maxSize.toDouble() / max(base.cols(), base.rows())).coerceAtLeast(1.0)
-        val ref = Mat()
-        Imgproc.resize(base, ref, Size(base.cols() * scale, base.rows() * scale), 0.0, 0.0, Imgproc.INTER_CUBIC)
-        base.release()
+    private val refSharp: Double
+    private val ref = Mat()
+    private val sum = Mat()
+    private val wsum: Mat
+    private val lock = Mutex()
+    private val aligners = Channel<FrameAligner>(workers)
+    private val all = ArrayList<FrameAligner>()
 
-        val sum = Mat()
+    private val used = AtomicInteger(1)
+    private val total = AtomicInteger(1)
+    private val blurry = AtomicInteger(0)
+    private val unmatched = AtomicInteger(0)
+
+    /** Frames merged so far, including the reference. */
+    val merged get() = used.get()
+
+    init {
+        val m = (max(loader.uprightW, loader.uprightH) * driftMargin).roundToInt() + (max(this.box.width, this.box.height) * 0.08).roundToInt()
+        frameRect = BoxFrameLoader.clamp(
+            Rect(this.box.x - m, this.box.y - m, this.box.width + 2 * m, this.box.height + 2 * m),
+            loader.uprightW, loader.uprightH,
+        )
+        inner = Rect(this.box.x - frameRect.x, this.box.y - frameRect.y, this.box.width, this.box.height)
+
+        val boxed = reference.submat(this.box)
+        refSharp = Project.sharpness(boxed)
+        Imgproc.resize(boxed, ref, Size(this.box.width * scale, this.box.height * scale), 0.0, 0.0, Imgproc.INTER_CUBIC)
+        boxed.release()
         ref.convertTo(sum, CvType.CV_32FC3)
-        val wsum = Mat(ref.rows(), ref.cols(), CvType.CV_32FC1, Scalar(1.0))
-        var used = 1
-        FrameAligner(ref).use { aligner ->
-            val order = sharp.indices.filter { it != best }.sortedByDescending { sharp[it] }
-            order.forEachIndexed { n, i ->
-                onProgress(files.size + n, steps, "Merging frame ${n + 2}/${files.size}")
-                val ratio = (sharp[i] / maxSharp).toFloat()
-                if (ratio < MIN_SHARPNESS) return@forEachIndexed // motion-blurred: would only soften
-                val (img, _) = load(files[i], rotationDegrees, lens, undistort)
-                val (res, _) = aligner.align(img)
-                img.release()
-                if (res == null) return@forEachIndexed
-                val w = (ratio * ratio).toDouble()
-                val f = Mat()
-                res.warped.convertTo(f, CvType.CV_32FC3)
-                val invalid = Mat()
-                Core.bitwise_not(res.valid, invalid)
-                f.setTo(Scalar(0.0, 0.0, 0.0), invalid)
-                Core.scaleAdd(f, w, sum, sum)
-                val vf = Mat()
-                res.valid.convertTo(vf, CvType.CV_32FC1, w / 255.0)
-                Core.add(wsum, vf, wsum)
-                listOf(f, invalid, vf).forEach { it.release() }
-                res.warped.release(); res.valid.release()
-                used++
-            }
-        }
-        onProgress(steps, steps, "Finishing")
+        wsum = Mat(ref.rows(), ref.cols(), CvType.CV_32FC1, Scalar(1.0))
+        repeat(workers) { FrameAligner(ref).also { all += it; aligners.trySend(it) } }
+    }
 
+    /** Aligns and merges one frame. Safe to call from several coroutines at once. */
+    suspend fun add(file: File) {
+        val t0 = System.nanoTime()
+        total.incrementAndGet()
+        val frame = loader.loadRegion(file, frameRect)
+        val t1 = System.nanoTime()
+        val innerMat = frame.submat(BoxFrameLoader.clamp(inner, frame.cols(), frame.rows()))
+        val ratio = (Project.sharpness(innerMat) / refSharp).toFloat()
+        innerMat.release()
+        if (ratio < MIN_SHARPNESS) { // motion-blurred: would only soften
+            frame.release(); blurry.incrementAndGet()
+            Log.d(TAG, "${file.name}: blurry (${"%.2f".format(ratio)}), load ${ms(t0, t1)} ms")
+            return
+        }
+        val aligner = aligners.receive()
+        val (res, _) = try { aligner.align(frame) } finally { aligners.send(aligner); frame.release() }
+        val t2 = System.nanoTime()
+        if (res == null) {
+            unmatched.incrementAndGet()
+            Log.d(TAG, "${file.name}: no match, load ${ms(t0, t1)} ms, align ${ms(t1, t2)} ms")
+            return
+        }
+        val w = (min(ratio, 1.5f) * min(ratio, 1.5f)).toDouble()
+        lock.withLock {
+            val f = Mat()
+            res.warped.convertTo(f, CvType.CV_32FC3)
+            val invalid = Mat()
+            Core.bitwise_not(res.valid, invalid)
+            f.setTo(Scalar(0.0, 0.0, 0.0), invalid)
+            Core.scaleAdd(f, w, sum, sum)
+            val vf = Mat()
+            res.valid.convertTo(vf, CvType.CV_32FC1, w / 255.0)
+            Core.add(wsum, vf, wsum)
+            listOf(f, invalid, vf).forEach { it.release() }
+            used.incrementAndGet()
+        }
+        res.warped.release(); res.valid.release()
+        Log.d(TAG, "${file.name}: load ${ms(t0, t1)} ms, align ${ms(t1, t2)} ms, merge ${ms(t2, System.nanoTime())} ms")
+    }
+
+    /** Average + light unsharp mask (resampling softness only; stronger would amplify noise). */
+    suspend fun finish(): Result = lock.withLock {
         val w3 = Mat()
         Core.merge(listOf(wsum, wsum, wsum), w3)
-        Core.divide(sum, w3, sum)
-        w3.release(); wsum.release()
-
-        // light unsharp mask (resampling softness only; stronger would just amplify noise)
+        val avg = Mat()
+        Core.divide(sum, w3, avg)
+        w3.release()
         val blur = Mat()
-        Imgproc.GaussianBlur(sum, blur, Size(0.0, 0.0), 0.5 * scale)
-        Core.addWeighted(sum, 1.0 + SHARPEN, blur, -SHARPEN, 0.0, sum)
+        Imgproc.GaussianBlur(avg, blur, Size(0.0, 0.0), 0.5 * scale)
+        Core.addWeighted(avg, 1.0 + SHARPEN, blur, -SHARPEN, 0.0, avg)
         blur.release()
-
         val out = Mat()
-        sum.convertTo(out, CvType.CV_8UC3) // saturating
-        sum.release(); ref.release()
-        return Result(out, focal * scale, used, files.size)
+        avg.convertTo(out, CvType.CV_8UC3) // saturating
+        avg.release()
+        val principal = Point((loader.uprightW / 2.0 - box.x) * scale, (loader.uprightH / 2.0 - box.y) * scale)
+        Result(out, loader.focalPx * scale, principal, used.get(), total.get(), blurry.get(), unmatched.get(), scale)
     }
 
-    /** JPEG (sensor orientation) -> undistorted, upright 8UC3 + focal length in px. */
-    private fun load(f: File, rotationDegrees: Int, lens: LensCalibration, cache: UndistortCache): Pair<Mat, Double> {
-        val bmp = BitmapIO.decode(f, Int.MAX_VALUE)
-        var rgb = LinearColor.bitmapToRgb8(bmp)
-        bmp.recycle()
-        val focal = lens.focalPx(rgb.cols(), rgb.rows())
-        if (lens.needsSoftwareUndistort) {
-            val u = lens.undistort(rgb, cache)
-            rgb.release(); rgb = u
-        }
-        val code = when (((rotationDegrees % 360) + 360) % 360) {
-            90 -> Core.ROTATE_90_CLOCKWISE
-            180 -> Core.ROTATE_180
-            270 -> Core.ROTATE_90_COUNTERCLOCKWISE
-            else -> -1
-        }
-        if (code >= 0) {
-            val r = Mat()
-            Core.rotate(rgb, r, code)
-            rgb.release(); rgb = r
-        }
-        return rgb to focal
+    override fun close() {
+        all.forEach { it.close() }
+        aligners.close()
+        listOf(ref, sum, wsum).forEach { it.release() }
     }
 
-    /** Frames less sharp than this fraction of the sharpest one are skipped. */
-    private const val MIN_SHARPNESS = 0.45f
-    private const val SHARPEN = 0.3
+    companion object {
+        const val TAG = "Burst"
+        /** Frames less sharp than this fraction of the reference are skipped. */
+        private const val MIN_SHARPNESS = 0.45f
+        private const val SHARPEN = 0.3
+
+        fun ms(a: Long, b: Long) = (b - a) / 1_000_000
+    }
 }

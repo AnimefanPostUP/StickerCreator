@@ -34,7 +34,10 @@ import androidx.compose.material.icons.filled.Gesture
 import androidx.compose.material.icons.filled.Polyline
 import androidx.compose.material.icons.filled.BlurLinear
 import androidx.compose.material.icons.filled.Brush
+import androidx.compose.material.icons.filled.Details
+import androidx.compose.material.icons.filled.FilterCenterFocus
 import androidx.compose.material.icons.filled.Gradient
+import androidx.compose.material.icons.filled.Grain
 import androidx.compose.material.icons.filled.FormatPaint
 import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.CropSquare
@@ -164,7 +167,7 @@ import kotlin.math.min
 
 private val DEFAULTS = EditSettings()
 private val PANEL_HEIGHT = 236.dp
-private val TABS = listOf("Select", "Tone", "Color", "Ink", "Cutout", "Border", "Presets")
+private val TABS = listOf("Select", "Tone", "Color", "Detail", "Ink", "Cutout", "Border", "Presets")
 private const val SELECT_TAB = 0
 
 /** Selection tool configuration (UI state, shared by all tools). */
@@ -296,6 +299,23 @@ fun EditorScreen(
                         SectionDivider()
                         CompactSlider("Paper white", s.paperFlatten, 0f..1f, DEFAULTS.paperFlatten, { v -> set { copy(paperFlatten = v) } }, commit, icon = Icons.Filled.Description, track = Tracks.PaperWhite)
                     }
+                    3 -> {
+                        CompactSlider("Sharpen", s.sharpenAmount, 0f..2f, DEFAULTS.sharpenAmount, { v -> set { copy(sharpenAmount = v) } }, commit, icon = Icons.Filled.Details, track = Tracks.Sharpen)
+                        CompactSlider("Radius", s.sharpenRadius, 0.5f..3f, DEFAULTS.sharpenRadius, { v -> set { copy(sharpenRadius = v) } }, commit, "%.1f", icon = Icons.Filled.LineWeight, track = Tracks.Width)
+                        CompactSlider("Masking", s.sharpenMasking, 0f..1f, DEFAULTS.sharpenMasking, { v -> set { copy(sharpenMasking = v) } }, commit, icon = Icons.Filled.FilterCenterFocus, track = Tracks.Plain)
+                        SectionDivider()
+                        CompactSlider("Clarity", s.clarity, -1f..1f, DEFAULTS.clarity, { v -> set { copy(clarity = v) } }, commit, icon = Icons.Filled.Contrast, track = Tracks.Contrast)
+                        CompactSlider("Texture", s.texture, -1f..1f, DEFAULTS.texture, { v -> set { copy(texture = v) } }, commit, icon = Icons.Filled.Grain, track = Tracks.Contrast)
+                        SectionDivider()
+                        CompactSlider("Denoise", s.denoiseLuma, 0f..1f, DEFAULTS.denoiseLuma, { v -> set { copy(denoiseLuma = v) } }, commit, icon = Icons.Filled.BlurOn, track = Tracks.Noise)
+                        CompactSlider("Color noise", s.denoiseColor, 0f..1f, DEFAULTS.denoiseColor, { v -> set { copy(denoiseColor = v) } }, commit, icon = Icons.Filled.Palette, track = Tracks.ColorNoise)
+                        Text(
+                            "Sharpen: radius = edge width, masking = sharpen only edges (paper stays clean). Clarity = " +
+                                "large-scale contrast, texture = fine detail (negative softens). Denoise smooths grain, color " +
+                                "noise removes colored speckles. Only the colors change, not the cutout or the line art.",
+                            fontSize = 10.sp, lineHeight = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     2 -> {
                         CompactSlider("Temperature", s.temperature, -1f..1f, DEFAULTS.temperature, { v -> set { copy(temperature = v) } }, commit, icon = Icons.Filled.Thermostat, track = Tracks.Temperature)
                         CompactSlider("Tint", s.tint, -1f..1f, DEFAULTS.tint, { v -> set { copy(tint = v) } }, commit, icon = Icons.Filled.Colorize, track = Tracks.Tint)
@@ -315,7 +335,7 @@ fun EditorScreen(
                             fontSize = 10.sp, lineHeight = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    3 -> {
+                    4 -> {
                         CompactSlider("Ink threshold", s.inkThreshold, 0.05f..0.95f, DEFAULTS.inkThreshold, { v -> set { copy(inkThreshold = v) } }, commit, icon = Icons.Filled.Tonality, track = Tracks.Threshold)
                         CompactSlider("Edge softness", s.inkSoftness, 0.005f..0.3f, DEFAULTS.inkSoftness, { v -> set { copy(inkSoftness = v) } }, commit, icon = Icons.Filled.BlurOn, track = Tracks.Softness)
                         CompactSlider("Line smoothing", s.lineSmoothing, 0f..1f, DEFAULTS.lineSmoothing, { v -> set { copy(lineSmoothing = v) } }, commit, icon = Icons.Filled.ShowChart, track = Tracks.Smoothing)
@@ -332,7 +352,7 @@ fun EditorScreen(
                         }
                         ColorRow("Ink color", s.inkColorArgb, INK_COLORS) { c -> vm.edit { it.copy(settings = it.settings.copy(inkColorArgb = c)) } }
                     }
-                    4 -> {
+                    5 -> {
                         Text(
                             "Mask defaults: used by the automatic cutout and by selection steps without their own " +
                                 "sensitivity. Tone / Color / Ink settings never change the mask.",
@@ -348,7 +368,7 @@ fun EditorScreen(
                             vm.edit { it.copy(settings = it.settings.copy(fillHoles = v)) }
                         }
                     }
-                    5 -> {
+                    6 -> {
                         CompactSlider("Border width", s.borderWidth, 0f..1f, DEFAULTS.borderWidth, { v -> set { copy(borderWidth = v) } }, commit, icon = Icons.Filled.BorderOuter, track = Tracks.Width)
                         CompactSlider("Fill slits", s.borderBridge, 0f..1f, DEFAULTS.borderBridge, { v -> set { copy(borderBridge = v) } }, commit, icon = Icons.Filled.FormatColorFill, track = Tracks.Gaps)
                         SectionDivider()
@@ -358,7 +378,7 @@ fun EditorScreen(
                         SectionDivider()
                         ColorRow("Border color", s.borderColorArgb, BORDER_COLORS) { c -> vm.edit { it.copy(settings = it.settings.copy(borderColorArgb = c)) } }
                     }
-                    6 -> {
+                    7 -> {
                         OutlinedButton(onClick = { savePresetDialog = true }, modifier = Modifier.fillMaxWidth().height(36.dp)) {
                             Text("Save current settings as preset", fontSize = 13.sp)
                         }

@@ -40,6 +40,9 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
     /** The light-corrected image as is (ink source). */
     private var plain: Bitmap? = null
     private var baseKey: Any? = null
+    /** Color-smoothed / quantized image (null = same as the flat image). */
+    private var simpleKey: Any? = null
+    private var simple: Mat? = null
     /** Colors as shown: [plain], or color-smoothed / quantized. */
     private var base: Bitmap? = null
     private var inkKey: Any? = null
@@ -75,11 +78,24 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
         }
 
         // 1b. color smoothing / quantization (the ink layer keeps the unsmoothed image)
-        val bk = listOf(flatKey, pp.colorSmoothPx, s.colorSmooth, s.colorLevels)
+        val sk = listOf(flatKey, pp.colorSmoothPx, s.colorSmooth, s.colorLevels)
+        if (simpleKey != sk) {
+            simple?.release()
+            simple = if (pp.colorSmoothPx < 0.5f && s.colorLevels < 2) null
+            else ColorSimplify.apply(flatRgb8!!, pp.colorSmoothPx, s.colorSmooth, s.colorLevels)
+            simpleKey = sk
+        }
+        // 1c. detail: denoise, clarity / texture, sharpening
+        val bk = listOf(sk, pp.detail)
         if (baseKey != bk) {
-            base = if (pp.colorSmoothPx < 0.5f && s.colorLevels < 2) plain else {
-                val m = ColorSimplify.apply(flatRgb8!!, pp.colorSmoothPx, s.colorSmooth, s.colorLevels)
-                LinearColor.rgb8ToBitmap(m).also { m.release() }
+            val src = simple ?: flatRgb8!!
+            base = when {
+                !pp.detail.isIdentity -> {
+                    val m = DetailEnhance.apply(src, pp.detail)
+                    LinearColor.rgb8ToBitmap(m).also { m.release() }
+                }
+                simple != null -> LinearColor.rgb8ToBitmap(simple!!)
+                else -> plain
             }
             baseKey = bk
         }
@@ -160,7 +176,7 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
 
     override fun close() {
         linear.release(); illumination.release()
-        flat?.release(); flatRgb8?.release(); mask?.release(); maskFlat.release()
+        flat?.release(); flatRgb8?.release(); simple?.release(); mask?.release(); maskFlat.release()
         ctx?.close(); composer.close()
         opContexts.values.forEach { it.close() }
         opContexts.clear()
