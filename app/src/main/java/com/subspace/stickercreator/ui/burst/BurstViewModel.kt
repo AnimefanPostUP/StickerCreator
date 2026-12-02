@@ -197,7 +197,7 @@ class BurstViewModel(app: Application) : AndroidViewModel(app) {
                 ((box.r - box.l) * l.uprightW).roundToInt(), ((box.b - box.t) * l.uprightH).roundToInt(),
             )
             val session = withContext(Dispatchers.Default) {
-                BurstSession(target!!, boxPx, l, Project.BURST_MAX, upscale = _ui.value.upscale, driftMargin = if (manual) 0.12 else 0.05, workers = WORKERS)
+                BurstSession(target!!, boxPx, l.uprightW, l.uprightH, l.focalPx, Project.BURST_MAX, upscale = _ui.value.upscale, driftMargin = if (manual) 0.12 else 0.05, workers = WORKERS)
             }
             target?.release(); target = null
             val result = session.use { s ->
@@ -207,7 +207,7 @@ class BurstViewModel(app: Application) : AndroidViewModel(app) {
                     val workers = List(WORKERS) {
                         launch(Dispatchers.Default) {
                             for (f in queue) {
-                                s.add(f)
+                                s.add(f, l)
                                 withContext(Dispatchers.IO) { f.delete() }
                                 val n = processed.incrementAndGet()
                                 _ui.update { u -> u.copy(merged = n).let { it.copy(progress = progressOf(it, count)) } }

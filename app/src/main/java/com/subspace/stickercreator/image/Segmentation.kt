@@ -173,8 +173,9 @@ object Segmentation {
          * Wide enclosed paper (e.g. a white body with an open outline) is kept.
          */
         fun outlineCleanup(cur: Mat): Mat {
-            // 1. dark outline (luma only, colored ink does not count), gaps bridged
-            val dark = darkMask(flat, p.tolerance)
+            // 1. dark outline (neutral dark + very dark colored ink), gaps bridged
+            val dark = darkMask(flat, p.tolerance, anyHueBelow = 0.38)
+            val protect = outlineProtect(dark)
             val closed = if (p.gapRadius >= 1f) closeByDistance(dark, p.gapRadius) else dark.clone()
             val open = Mat()
             Core.bitwise_not(closed, open)
@@ -184,8 +185,9 @@ object Segmentation {
             val res = Mat()
             Core.bitwise_not(outside, res)
             outside.release()
-            // dark strokes themselves always stay (hatching inside an open outline, ...)
-            Core.bitwise_or(res, dark, res)
+            // dark strokes themselves always stay (hatching inside an open outline, ...), including
+            // where a speck covers the line and its soft edge
+            Core.bitwise_or(res, protect, res)
             Core.bitwise_and(res, cur, res)
 
             // 2. narrow paper slivers connected to the outside through raw paper
@@ -203,11 +205,9 @@ object Segmentation {
             Core.bitwise_and(cand, reach, cand)
             reach.release(); rawPaper.release()
             val rn = max(2.0, p.gapRadius * 0.6)
-            val k = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(2 * rn + 1, 2 * rn + 1))
-            val wide = Mat()
-            Imgproc.morphologyEx(cand, wide, Imgproc.MORPH_OPEN, k)
-            k.release()
+            val wide = openByDistance(cand, rn.toFloat())
             Core.subtract(cand, wide, cand) // = narrow parts
+            Core.subtract(cand, protect, cand)
             Core.subtract(res, cand, res)
             cand.release(); wide.release()
 
@@ -216,7 +216,7 @@ object Segmentation {
             val count = Imgproc.connectedComponentsWithStats(res, labels, stats, cent, 8, CvType.CV_32S)
             if (count > 1) {
                 val lab = IntArray(n); labels.get(0, 0, lab)
-                val dk = ByteArray(n); dark.get(0, 0, dk)
+                val dk = ByteArray(n); protect.get(0, 0, dk)
                 val darkCount = IntArray(count)
                 for (i in 0 until n) if (dk[i].toInt() != 0) darkCount[lab[i]]++
                 val minArea = max(8, (n * 0.002f).roundToInt())
@@ -230,7 +230,7 @@ object Segmentation {
                     res.put(0, 0, px)
                 }
             }
-            listOf(labels, stats, cent, dark).forEach { it.release() }
+            listOf(labels, stats, cent, dark, protect).forEach { it.release() }
             return res
         }
 
@@ -249,6 +249,7 @@ object Segmentation {
          */
         fun brushCleanup(cur: Mat, stroke: Mat): Mat {
             val dark = darkMask(flat, p.tolerance, anyHueBelow = 0.38)
+            val protect = outlineProtect(dark)
             val closed = if (p.gapRadius >= 1f) closeByDistance(dark, p.gapRadius) else dark.clone()
             val notCur = Mat(); Core.bitwise_not(cur, notCur)
 
@@ -263,10 +264,7 @@ object Segmentation {
             val rawPaper = Mat(); Core.bitwise_not(rawInk, rawPaper)
             val cand = Mat(); Core.bitwise_and(rawPaper, cur, cand)
             val rn = max(1.5, p.gapRadius * 0.3)
-            val k = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(2 * rn + 1, 2 * rn + 1))
-            val wide = Mat()
-            Imgproc.morphologyEx(cand, wide, Imgproc.MORPH_OPEN, k)
-            k.release()
+            val wide = openByDistance(cand, rn.toFloat())
             Core.subtract(cand, wide, cand)          // narrow paper only
             // ...and only right next to dark lines (a real gap between outline parts)
             val notDark = Mat(); Core.bitwise_not(dark, notDark)
@@ -279,23 +277,39 @@ object Segmentation {
             Core.bitwise_and(cand, stroke, cand)
             val slivers = reachedFrom(notCur, cand)
             Core.bitwise_or(remove, slivers, remove)
-            Core.subtract(remove, dark, remove)
+            Core.subtract(remove, protect, remove)
 
             val out = Mat()
             Core.subtract(cur, remove, out)
 
             // 3. fill back small bites: closing of the result, only where something was removed
             val rc = max(2.0, min(w, h) * 0.005)
-            val kc = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(2 * rc + 1, 2 * rc + 1))
-            val smooth = Mat()
-            Imgproc.morphologyEx(out, smooth, Imgproc.MORPH_CLOSE, kc)
-            kc.release()
+            val smooth = closeByDistance(out, rc.toFloat())
             Core.bitwise_and(smooth, remove, smooth)
             Core.bitwise_or(out, smooth, out)
 
-            listOf(dark, closed, notCur, passable, rawPaper, cand, wide, notDark, dist, nearDark, slivers, remove, smooth)
+            listOf(dark, protect, closed, notCur, passable, rawPaper, cand, wide, notDark, dist, nearDark, slivers, remove, smooth)
                 .forEach { it.release() }
             return out
+        }
+
+        /**
+         * What the cleanup tools must never remove: the dark outline including the parts where a
+         * colored speck covers or touches it. Those pixels are dark but colorful, so they fail the
+         * neutral "black line" test; here every *dark-valued* pixel (any hue, brightest channel
+         * below ~0.5) that is connected to the black line counts as line. Bright specks and paper
+         * are not dark-valued, so they are still removed and no paper gap gets bridged.
+         * Plus a 1 px rim for the line's soft (anti-aliased) edge.
+         */
+        private fun outlineProtect(dark: Mat): Mat {
+            val darkish = valueBelow(flat, 0.52 - 0.12 * p.tolerance)
+            val line = reachedFrom(dark, darkish)
+            darkish.release()
+            Core.bitwise_or(line, dark, line)
+            val k = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0))
+            Imgproc.dilate(line, line, k)
+            k.release()
+            return line
         }
 
         /** Pixels of [through] 4-connected (via [through]) to a pixel of [seed]. */
@@ -381,7 +395,31 @@ object Segmentation {
      * distance transforms: O(pixels) no matter how large r is, so even sketchy outlines with big
      * gaps can be bridged quickly. Returns a new 8UC1 mask.
      */
-    fun closeByDistance(mask: Mat, r: Float): Mat {
+    fun closeByDistance(mask: Mat, r: Float): Mat = closeByDistanceImpl(mask, r)
+
+    /**
+     * Morphological opening with a round element of radius [r] (removes parts narrower than 2r),
+     * via two distance transforms: O(pixels) for any r. Returns a new 8UC1 mask.
+     */
+    fun openByDistance(mask: Mat, r: Float): Mat {
+        val d1 = Mat()
+        Imgproc.distanceTransform(mask, d1, Imgproc.DIST_L2, 5)        // distance to the outside
+        val eroded = Mat()
+        Imgproc.threshold(d1, eroded, r.toDouble(), 255.0, Imgproc.THRESH_BINARY)
+        eroded.convertTo(eroded, CvType.CV_8UC1)
+        val inv = Mat()
+        Core.bitwise_not(eroded, inv)
+        val d2 = Mat()
+        Imgproc.distanceTransform(inv, d2, Imgproc.DIST_L2, 5)          // distance to the eroded core
+        val opened = Mat()
+        Imgproc.threshold(d2, opened, r.toDouble(), 255.0, Imgproc.THRESH_BINARY_INV)
+        opened.convertTo(opened, CvType.CV_8UC1)
+        Core.bitwise_and(opened, mask, opened)
+        listOf(d1, eroded, inv, d2).forEach { it.release() }
+        return opened
+    }
+
+    private fun closeByDistanceImpl(mask: Mat, r: Float): Mat {
         val inv = Mat()
         Core.bitwise_not(mask, inv)
         val d1 = Mat()
@@ -469,6 +507,24 @@ object Segmentation {
             ((l - m) / w).coerceIn(0f, 1f), ((t - m) / h).coerceIn(0f, 1f),
             ((r + m) / w).coerceIn(0f, 1f), ((b + m) / h).coerceIn(0f, 1f),
         )
+    }
+
+    /** 255 where the brightest channel (gamma space, 0..1) of the flattened image is below [thr]: dark in any hue. */
+    fun valueBelow(flatLin: Mat, thr: Double): Mat {
+        val g = Mat()
+        Core.min(flatLin, Scalar(1.0, 1.0, 1.0), g)
+        Core.max(g, Scalar(0.0, 0.0, 0.0), g)
+        Core.pow(g, 1.0 / LinearColor.GAMMA, g)
+        val ch = ArrayList<Mat>(3)
+        Core.split(g, ch)
+        g.release()
+        val mx = Mat()
+        Core.max(ch[0], ch[1], mx); Core.max(mx, ch[2], mx)
+        ch.forEach { it.release() }
+        val out = Mat()
+        Core.compare(mx, Scalar(thr), out, Core.CMP_LT)
+        mx.release()
+        return out
     }
 
     /** 255 where the flattened image is not paper-like (dark or colorful). */

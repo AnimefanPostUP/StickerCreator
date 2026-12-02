@@ -1,6 +1,23 @@
 package com.subspace.stickercreator.ui.home
 
+import android.content.Context
 import android.graphics.Bitmap
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridItemSpanScope
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.material.icons.automirrored.filled.ViewList
+import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.LinearProgressIndicator
+import android.widget.Toast
+import com.subspace.stickercreator.scan.VideoStacker
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -16,8 +33,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesomeMotion
@@ -52,7 +67,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.subspace.stickercreator.data.WorkFiles
+import com.subspace.stickercreator.ui.common.CameraProbe
 import com.subspace.stickercreator.image.BitmapIO
 import com.subspace.stickercreator.scan.Project
 import com.subspace.stickercreator.scan.ProjectManifest
@@ -65,7 +82,7 @@ import java.util.Date
 
 private class ProjectItem(val dir: File, val manifest: ProjectManifest, val thumb: Bitmap?)
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun HomeScreen(
     onQuickPhoto: () -> Unit,
@@ -80,12 +97,24 @@ fun HomeScreen(
     var reload by remember { mutableIntStateOf(0) }
     var importing by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf<ProjectItem?>(null) }
+    val prefs = remember { ctx.getSharedPreferences("home", Context.MODE_PRIVATE) }
+    var probeResult by remember { mutableStateOf<String?>(null) }
+    // video import: picked video -> settings dialog -> progress
+    var videoUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    var videoProgress by remember { mutableStateOf<Pair<Float, String>?>(null) }
+    val burstPrefs = remember { ctx.getSharedPreferences("burst", Context.MODE_PRIVATE) }
+    var videoFrames by remember { mutableIntStateOf(burstPrefs.getInt("videoFrames", 20)) }
+    var videoUpscale by remember { mutableIntStateOf(burstPrefs.getInt("upscale", 2).coerceIn(2, 4)) }
+    val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) videoUri = uri
+    }
+    var grid by remember { mutableStateOf(prefs.getBoolean("grid", false)) }
 
     LaunchedEffect(reload) {
         projects = withContext(Dispatchers.IO) {
             Project.list(WorkFiles.projectsDir(ctx)).map { (dir, m) ->
                 val f = File(dir, Project.PREVIEW)
-                ProjectItem(dir, m, if (f.exists()) runCatching { BitmapIO.decode(f, 240) }.getOrNull() else null)
+                ProjectItem(dir, m, if (f.exists()) runCatching { BitmapIO.decode(f, 360) }.getOrNull() else null)
             }
         }
     }
@@ -107,21 +136,50 @@ fun HomeScreen(
         }
     }
 
-    Scaffold(topBar = { TopAppBar(title = { Text("Sticker Creator") }) }) { pad ->
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    // long-press: hidden camera access test (debug)
+                    Text(
+                        "Sticker Creator",
+                        Modifier.combinedClickable(onClick = {}, onLongClick = {
+                            scope.launch {
+                                probeResult = "Testing cameras…"
+                                probeResult = runCatching { CameraProbe.run(ctx) }.getOrElse { "Probe failed: ${it.message}" }
+                            }
+                        }),
+                    )
+                },
+            )
+        },
+    ) { pad ->
         Box(Modifier.fillMaxSize().padding(pad)) {
-            LazyColumn(
-                Modifier.fillMaxSize().padding(horizontal = 16.dp),
+            val full: (LazyGridItemSpanScope.() -> GridItemSpan) = { GridItemSpan(maxLineSpan) }
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(104.dp),
+                modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                item {
+                item(span = full) {
                     ActionCard(Icons.Filled.PhotoCamera, "Photo", "One photo (lens + angle corrected), then cut out and edit. You can add more shots later.", onQuickPhoto)
                 }
-                item {
+                item(span = full) {
                     ActionCard(Icons.Filled.PhotoLibrary, "Import from gallery", "Edit a photo you already took.") {
                         picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                     }
                 }
-                item {
+                item(span = full) {
+                    ActionCard(
+                        Icons.Filled.Videocam, "Video (assemble from frames)",
+                        "Pick a short, steady video of the drawing: the sharpest frames are aligned and merged " +
+                            "into one sharper, less noisy picture.",
+                    ) {
+                        videoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+                    }
+                }
+                item(span = full) {
                     ActionCard(
                         Icons.Filled.BurstMode, "Detail burst (high resolution)",
                         "Hold still while a fast series of frames is taken; they are merged into one sharper, " +
@@ -129,7 +187,7 @@ fun HomeScreen(
                         onBurst,
                     )
                 }
-                item {
+                item(span = full) {
                     ActionCard(
                         Icons.Filled.AutoAwesomeMotion, "Remove glare (multiple lights)",
                         "Reference shot first, then shots with the light or angle changed. Wherever the reference " +
@@ -138,30 +196,128 @@ fun HomeScreen(
                     )
                 }
                 if (projects.isNotEmpty()) {
-                    item { Text("Projects", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 6.dp)) }
-                    items(projects, key = { it.dir.name }) { p ->
-                        Card(Modifier.fillMaxWidth().clickable { onOpenProject(p.dir.name) }) {
-                            Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    item(span = full) {
+                        Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Projects", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                            IconButton(onClick = { grid = !grid; prefs.edit().putBoolean("grid", grid).apply() }) {
+                                if (grid) Icon(Icons.AutoMirrored.Filled.ViewList, "Show as list")
+                                else Icon(Icons.Filled.GridView, "Show as grid")
+                            }
+                        }
+                    }
+                    if (grid) {
+                        items(projects, key = { it.dir.name }) { p ->
+                            Box(
+                                Modifier.aspectRatio(1f).clip(RoundedCornerShape(10.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                                    .combinedClickable(
+                                        onClick = { onOpenProject(p.dir.name) },
+                                        onLongClick = { confirmDelete = p },
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
                                 p.thumb?.let {
-                                    Image(
-                                        it.asImageBitmap(), null, contentScale = ContentScale.Crop,
-                                        modifier = Modifier.size(56.dp).clip(RoundedCornerShape(8.dp)),
-                                    )
-                                    Spacer(Modifier.width(12.dp))
+                                    Image(it.asImageBitmap(), null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize().padding(4.dp))
                                 }
-                                Column(Modifier.weight(1f)) {
-                                    Text(DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(p.manifest.createdAt)))
-                                    Text("${p.manifest.frames.size + 1} shots", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    } else {
+                        items(projects, key = { it.dir.name }, span = { GridItemSpan(maxLineSpan) }) { p ->
+                            Card(Modifier.fillMaxWidth().clickable { onOpenProject(p.dir.name) }) {
+                                Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    p.thumb?.let {
+                                        Image(
+                                            it.asImageBitmap(), null, contentScale = ContentScale.Crop,
+                                            modifier = Modifier.size(56.dp).clip(RoundedCornerShape(8.dp)),
+                                        )
+                                        Spacer(Modifier.width(12.dp))
+                                    }
+                                    Column(Modifier.weight(1f)) {
+                                        Text(DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(p.manifest.createdAt)))
+                                        Text("${p.manifest.frames.size + 1} shots", style = MaterialTheme.typography.bodySmall)
+                                    }
+                                    IconButton(onClick = { confirmDelete = p }) { Icon(Icons.Filled.Delete, "Delete") }
                                 }
-                                IconButton(onClick = { confirmDelete = p }) { Icon(Icons.Filled.Delete, "Delete") }
                             }
                         }
                     }
                 }
-                item { Spacer(Modifier.padding(8.dp)) }
+                item(span = full) { Spacer(Modifier.padding(8.dp)) }
             }
             if (importing) CircularProgressIndicator(Modifier.align(Alignment.Center))
         }
+    }
+
+    videoUri?.let { uri ->
+        if (videoProgress == null) {
+            AlertDialog(
+                onDismissRequest = { videoUri = null },
+                title = { Text("Assemble from video") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Frames to merge", style = MaterialTheme.typography.labelLarge)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            for (n in listOf(10, 20, 30, 45)) {
+                                FilterChip(selected = videoFrames == n, onClick = { videoFrames = n }, label = { Text("$n") })
+                            }
+                        }
+                        Text("Upscale", style = MaterialTheme.typography.labelLarge)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            for (n in 2..4) {
+                                FilterChip(selected = videoUpscale == n, onClick = { videoUpscale = n }, label = { Text("x$n") })
+                            }
+                        }
+                        Text(
+                            "The sharpest frames of the whole clip are used. Best: hold the phone still over the " +
+                                "drawing for a few seconds; 4K video gives the most detail.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        burstPrefs.edit().putInt("videoFrames", videoFrames).apply()
+                        videoProgress = 0f to "Opening video…"
+                        scope.launch {
+                            val result = runCatching {
+                                VideoStacker.import(ctx, uri, videoFrames, videoUpscale) { f, m -> videoProgress = f to m }
+                            }
+                            videoProgress = null
+                            videoUri = null
+                            result.onSuccess {
+                                Toast.makeText(ctx, it.message, Toast.LENGTH_LONG).show()
+                                onImported(it.projectId)
+                            }.onFailure {
+                                Toast.makeText(ctx, "Video import failed: ${it.message}", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }) { Text("Start") }
+                },
+                dismissButton = { TextButton(onClick = { videoUri = null }) { Text("Cancel") } },
+            )
+        }
+    }
+    videoProgress?.let { (f, m) ->
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Assembling picture") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    LinearProgressIndicator(progress = { f }, modifier = Modifier.fillMaxWidth())
+                    Text(m, style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = {},
+        )
+    }
+
+    probeResult?.let { r ->
+        AlertDialog(
+            onDismissRequest = { probeResult = null },
+            title = { Text("Camera access test") },
+            text = { Text(r, fontSize = 12.sp) },
+            confirmButton = { TextButton(onClick = { probeResult = null }) { Text("OK") } },
+        )
     }
 
     confirmDelete?.let { p ->

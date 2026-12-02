@@ -18,6 +18,19 @@ import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.sp
+import com.subspace.stickercreator.scan.LensSource
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.roundToInt
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.SurfaceOrientedMeteringPointFactory
 import com.google.common.util.concurrent.ListenableFuture
@@ -64,7 +77,21 @@ class CameraRig(
     val lens: LensCalibration,
     val executor: Executor,
     val camera: Camera? = null,
+    /** All back lenses that can be selected (only shown when there is more than one). */
+    val lenses: List<CameraLens> = emptyList(),
+    /** The lens in use ([CameraLens.key]). */
+    val lensKey: String? = null,
 )
+
+/**
+ * One selectable back lens.
+ * @param cameraId the Camera2 camera that is bound
+ * @param zoom null: the camera is used as is; else this zoom ratio on [cameraId] (a lens that is
+ *   only reachable through the logical multi-camera, e.g. the ultra-wide at 0.6x)
+ */
+data class CameraLens(val key: String, val equivMm: Int, val cameraId: String, val zoom: Float?) {
+    val label get() = "$equivMm mm"
+}
 
 @Composable
 fun CameraPermissionGate(content: @Composable () -> Unit) {
@@ -86,31 +113,144 @@ fun CameraPermissionGate(content: @Composable () -> Unit) {
     }
 }
 
-/** Camera preview that binds the back camera and reports the [CameraRig] once ready. */
+/**
+ * Camera preview that binds the back camera and reports the [CameraRig] once ready (again after
+ * every lens switch). With several back lenses, lens pills (e.g. "14 mm | 24 mm") are shown
+ * above the shutter; the choice is remembered for all camera screens.
+ */
 @Composable
-fun CameraView(modifier: Modifier = Modifier, highQuality: Boolean, onReady: (CameraRig) -> Unit) {
+fun CameraView(
+    modifier: Modifier = Modifier,
+    highQuality: Boolean,
+    lensSwitchEnabled: Boolean = true,
+    onReady: (CameraRig) -> Unit,
+) {
     val ctx = LocalContext.current
     val owner = LocalLifecycleOwner.current
+    val prefs = remember { ctx.getSharedPreferences("camera", Context.MODE_PRIVATE) }
+    var lensKey by remember { mutableStateOf(prefs.getString(KEY_LENS, null)) }
+    var rig by remember { mutableStateOf<CameraRig?>(null) }
     val previewView = remember {
         PreviewView(ctx).apply { scaleType = PreviewView.ScaleType.FIT_CENTER }
     }
-    LaunchedEffect(previewView) {
-        onReady(bindBackCamera(ctx, owner, previewView, highQuality))
+    LaunchedEffect(previewView, lensKey) {
+        val r = bindBackCamera(ctx, owner, previewView, highQuality, lensKey)
+        rig = r
+        onReady(r)
     }
-    AndroidView(factory = { previewView }, modifier = modifier)
+    Box(modifier) {
+        AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
+        val lenses = rig?.lenses.orEmpty()
+        if (lensSwitchEnabled && lenses.size > 1) {
+            Row(
+                Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 150.dp)
+                    .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(50))
+                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                for (l in lenses) {
+                    val selected = l.key == rig?.lensKey
+                    Text(
+                        l.label,
+                        color = if (selected) Color.Black else Color.White,
+                        fontSize = 13.sp,
+                        modifier = Modifier
+                            .background(if (selected) Color(0xFFFFD54F) else Color.Transparent, RoundedCornerShape(50))
+                            .clickable(enabled = !selected) {
+                                lensKey = l.key
+                                prefs.edit().putString(KEY_LENS, l.key).apply()
+                            }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+private const val KEY_LENS = "lens"
+
+/** 35 mm equivalent focal length of a camera (from focal length and sensor size), or null. */
+private fun equivMm(c: CameraCharacteristics): Float? {
+    val f = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: return null
+    val size = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return null
+    val diag = hypot(size.width, size.height)
+    return if (diag > 0f) f * 43.27f / diag else null
+}
+
+/**
+ * Back lenses: every back camera the system lists, plus lenses inside a logical multi-camera
+ * (reached by zooming that camera, as most phones only allow that). Same focal length = one entry.
+ */
+@OptIn(ExperimentalCamera2Interop::class)
+private fun listLenses(provider: ProcessCameraProvider): List<CameraLens> {
+    val out = ArrayList<CameraLens>()
+    for (info in provider.availableCameraInfos.filter { it.lensFacing == CameraSelector.LENS_FACING_BACK }) {
+        val c2 = runCatching { Camera2CameraInfo.from(info) }.getOrNull() ?: continue
+        val id = c2.cameraId
+        val map = runCatching { c2.cameraCharacteristicsMap }.getOrDefault(emptyMap())
+        val own = map[id]?.let(::equivMm) ?: continue
+        out += CameraLens(id, own.roundToInt(), id, null)
+        val range = c2.getCameraCharacteristic(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+        for ((pid, pc) in map) {
+            if (pid == id) continue
+            val eq = equivMm(pc) ?: continue
+            val ratio = eq / own
+            if (abs(ratio - 1f) < 0.08f || range == null) continue
+            if (ratio < range.lower - 0.02f || ratio > range.upper) continue
+            out += CameraLens("$id:$pid", eq.roundToInt(), id, max(ratio, range.lower))
+        }
+    }
+    // one entry per focal length; prefer a directly bound camera over a zoomed one
+    val unique = ArrayList<CameraLens>()
+    for (l in out.sortedWith(compareBy<CameraLens> { it.zoom != null })) {
+        if (unique.none { abs(it.equivMm - l.equivMm) <= 2 }) unique += l
+    }
+    return unique.sortedBy { it.equivMm }
 }
 
 @OptIn(ExperimentalCamera2Interop::class)
-private suspend fun bindBackCamera(ctx: Context, owner: LifecycleOwner, previewView: PreviewView, highQuality: Boolean): CameraRig {
+private suspend fun bindBackCamera(
+    ctx: Context,
+    owner: LifecycleOwner,
+    previewView: PreviewView,
+    highQuality: Boolean,
+    lensKey: String?,
+): CameraRig {
     val provider = suspendCancellableCoroutine { cont ->
         val future = ProcessCameraProvider.getInstance(ctx)
         future.addListener({
             runCatching { future.get() }.fold({ cont.resume(it) }, { cont.resumeWithException(it) })
         }, ContextCompat.getMainExecutor(ctx))
     }
-    val selector = CameraSelector.DEFAULT_BACK_CAMERA
-    val info = provider.availableCameraInfos.firstOrNull { it.lensFacing == CameraSelector.LENS_FACING_BACK }
-    val lens = info?.let { LensCalibration.read(it) } ?: LensCalibration.estimated()
+    val lenses = runCatching { listLenses(provider) }.getOrDefault(emptyList())
+    val defaultInfo = provider.availableCameraInfos.firstOrNull { it.lensFacing == CameraSelector.LENS_FACING_BACK }
+    val defaultId = defaultInfo?.let { runCatching { Camera2CameraInfo.from(it).cameraId }.getOrNull() }
+    val chosen = lenses.firstOrNull { it.key == lensKey }
+        ?: lenses.firstOrNull { it.cameraId == defaultId && it.zoom == null }
+    val info = chosen?.let { c ->
+        provider.availableCameraInfos.firstOrNull { runCatching { Camera2CameraInfo.from(it).cameraId }.getOrNull() == c.cameraId }
+    } ?: defaultInfo
+    val selector = if (chosen != null && info != null) {
+        CameraSelector.Builder()
+            .requireLensFacing(CameraSelector.LENS_FACING_BACK)
+            .addCameraFilter { infos -> infos.filter { runCatching { Camera2CameraInfo.from(it).cameraId }.getOrNull() == chosen.cameraId } }
+            .build()
+    } else {
+        CameraSelector.DEFAULT_BACK_CAMERA
+    }
+    var lens = info?.let { LensCalibration.read(it) } ?: LensCalibration.estimated()
+    val zoom = chosen?.zoom
+    if (zoom != null) {
+        // Zoomed onto another lens of a multi-camera: the camera crops / switches and corrects
+        // that lens itself; only the field of view changes for us.
+        lens = lens.copy(
+            source = if (lens.source == LensSource.ESTIMATED) LensSource.ESTIMATED else LensSource.HARDWARE,
+            fx = lens.fx * zoom, fy = lens.fy * zoom,
+            cx = lens.arrayW / 2f, cy = lens.arrayH / 2f,
+            k1 = 0f, k2 = 0f, k3 = 0f, p1 = 0f, p2 = 0f,
+        )
+    }
 
     val builder = ImageCapture.Builder()
         .setCaptureMode(if (highQuality) ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY else ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
@@ -131,7 +271,8 @@ private suspend fun bindBackCamera(ctx: Context, owner: LifecycleOwner, previewV
     val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
     provider.unbindAll()
     val camera = provider.bindToLifecycle(owner, selector, preview, capture)
-    return CameraRig(capture, lens, ContextCompat.getMainExecutor(ctx), camera)
+    if (zoom != null) runCatching { camera.cameraControl.setZoomRatio(zoom) }
+    return CameraRig(capture, lens, ContextCompat.getMainExecutor(ctx), camera, lenses, chosen?.key)
 }
 
 /** Captures into memory. @return sensor-oriented bitmap and the clockwise rotation to make it upright. */

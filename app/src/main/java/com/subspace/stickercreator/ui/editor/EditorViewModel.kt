@@ -1,5 +1,10 @@
 package com.subspace.stickercreator.ui.editor
 
+import android.util.Log
+import org.opencv.imgproc.Imgproc
+import org.opencv.core.Size
+import org.opencv.core.Mat
+import org.opencv.android.Utils
 import android.app.Application
 import android.graphics.Bitmap
 import android.net.Uri
@@ -36,6 +41,9 @@ import kotlin.math.min
 
 class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
+    /** [uri] null = failed with [error]. */
+    data class ExportResult(val uri: Uri?, val width: Int, val height: Int, val error: String? = null)
+
     data class Ui(
         val doc: EditorDoc = EditorDoc(),
         val preview: Bitmap? = null,
@@ -45,6 +53,11 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val processing: Boolean = false,
         val exporting: Boolean = false,
         val exportedUri: Uri? = null,
+        /** Export progress (0..1) and current step while [exporting]. */
+        val exportProgress: Float = 0f,
+        val exportStep: String = "",
+        /** Result of the last export, shown in a dialog until dismissed. */
+        val exportResult: ExportResult? = null,
         val message: String? = null,
         val canUndo: Boolean = false,
         val canRedo: Boolean = false,
@@ -233,6 +246,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearMessage() = _ui.update { it.copy(message = null) }
 
+    fun clearExportResult() = _ui.update { it.copy(exportResult = null) }
+
     /**
      * Before adding shots: store the current selection in the project, so alignment and the
      * paper-light estimate can focus on the drawing.
@@ -250,31 +265,69 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------- export ----------------
 
-    /** Re-runs the whole pipeline at full resolution and saves a transparent PNG to the gallery. */
-    fun export() {
+    /**
+     * Re-runs the whole pipeline at full resolution and saves a transparent PNG to the gallery.
+     * @param width target width in px (height follows the aspect ratio); null = as rendered
+     */
+    fun export(width: Int? = null) {
         val dir = projectDir ?: return
         if (_ui.value.exporting) return
-        _ui.update { it.copy(exporting = true) }
+        _ui.update { it.copy(exporting = true, exportProgress = 0f, exportStep = "Loading full-resolution image…", exportResult = null) }
         viewModelScope.launch(Dispatchers.Default) {
             val doc = _ui.value.doc
+            val t0 = System.nanoTime()
+            fun ms() = (System.nanoTime() - t0) / 1_000_000
+            fun step(p: Float, s: String) = _ui.update { it.copy(exportProgress = p, exportStep = s) }
+            var size = 0 to 0
             val result = runCatching {
+                Log.i(EXPORT_TAG, "export ${dir.name}, width=$width, ops=${doc.ops.size}")
                 val full = BitmapIO.decode(File(dir, Project.SOURCE), StickerPipeline.EXPORT_MAX)
+                Log.i(EXPORT_TAG, "source ${full.width}x${full.height} (${ms()} ms)")
+                step(0.1f, "Cutting out and applying edits (${full.width} × ${full.height})…")
                 val out = StickerPipeline(full).use { p ->
                     val layers = p.prepare(doc)
+                    Log.i(EXPORT_TAG, "layers prepared (${ms()} ms)")
+                    step(0.75f, "Rendering…")
                     GpuRenderer().use { it.render(layers, doc.settings) }
                 }
+                Log.i(EXPORT_TAG, "rendered ${out.width}x${out.height} (${ms()} ms)")
+                step(0.85f, "Trimming and scaling…")
                 val trimmed = trimTransparent(out, padding = 8)
+                Log.i(EXPORT_TAG, "trimmed ${trimmed.width}x${trimmed.height}")
+                val sized = if (width == null || width == trimmed.width) trimmed else scaleToWidth(trimmed, width)
+                size = sized.width to sized.height
+                step(0.93f, "Saving PNG…")
                 val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                BitmapIO.exportPngToGallery(getApplication(), trimmed, "sticker_$stamp")
+                BitmapIO.exportPngToGallery(getApplication(), sized, "sticker_${stamp}${width?.let { "_$it" } ?: ""}")
             }
+            result.onSuccess { Log.i(EXPORT_TAG, "saved $it (${ms()} ms)") }
+                .onFailure { Log.e(EXPORT_TAG, "export failed after ${ms()} ms", it) }
             _ui.update {
                 it.copy(
                     exporting = false,
-                    exportedUri = result.getOrNull(),
-                    message = result.fold({ "Saved to Pictures/StickerCreator" }, { e -> "Export failed: ${e.message}" }),
+                    exportProgress = 1f,
+                    exportedUri = result.getOrNull() ?: it.exportedUri,
+                    exportResult = ExportResult(
+                        result.getOrNull(), size.first, size.second,
+                        result.exceptionOrNull()?.let { e -> e.message ?: e.javaClass.simpleName },
+                    ),
                 )
             }
         }
+    }
+
+    /** Scales to [width] px (aspect kept); area averaging when shrinking, cubic when enlarging. */
+    private fun scaleToWidth(bmp: Bitmap, width: Int): Bitmap {
+        val height = max(1, (bmp.height.toLong() * width / bmp.width).toInt())
+        val src = Mat()
+        Utils.bitmapToMat(bmp, src) // premultiplied RGBA: correct for resampling
+        val dst = Mat()
+        val interp = if (width < bmp.width) Imgproc.INTER_AREA else Imgproc.INTER_CUBIC
+        Imgproc.resize(src, dst, Size(width.toDouble(), height.toDouble()), 0.0, 0.0, interp)
+        val out = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        Utils.matToBitmap(dst, out)
+        src.release(); dst.release()
+        return out
     }
 
     /** Crops fully transparent margins (stickers should be tight around their border). */
@@ -305,6 +358,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     companion object {
+        private const val EXPORT_TAG = "Export"
         private const val MAX_HISTORY = 100
     }
 }

@@ -101,7 +101,7 @@ fun BurstScreen(onDone: (projectId: String) -> Unit, onBack: () -> Unit, vm: Bur
         }
         Box(Modifier.fillMaxSize().background(Color.Black)) {
             if (ui.phase != BurstViewModel.Phase.PROCESSING) {
-                CameraView(Modifier.fillMaxSize(), highQuality = false) { rig = it }
+                CameraView(Modifier.fillMaxSize(), highQuality = false, lensSwitchEnabled = ui.phase == BurstViewModel.Phase.READY) { rig = it }
             }
             // target box over the preview (preview is FIT_CENTER, same aspect as the photos)
             val box = ui.box

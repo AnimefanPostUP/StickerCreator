@@ -36,7 +36,11 @@ import kotlin.math.roundToInt
 class BurstSession(
     reference: Mat,
     box: Rect,
-    private val loader: BoxFrameLoader,
+    /** Size of the full upright frames (= [reference]'s size). */
+    private val imageW: Int,
+    private val imageH: Int,
+    /** Focal length in px of the full frames. */
+    private val focalPx: Double,
     maxSize: Int,
     /** Requested upscaling (2..4); limited so the result's long side stays within [maxSize]. */
     upscale: Int = 2,
@@ -62,8 +66,8 @@ class BurstSession(
     private val box = BoxFrameLoader.clamp(box, reference.cols(), reference.rows())
     private val scale = min(upscale.toDouble(), maxSize.toDouble() / max(this.box.width, this.box.height)).coerceAtLeast(1.0)
 
-    /** What each frame is decoded to: the box plus drift margin. */
-    private val frameRect: Rect
+    /** What each frame is decoded / cut to: the box plus drift margin (full-frame coordinates). */
+    val frameRect: Rect
     /** The box inside [frameRect] (assuming no drift; used for the sharpness check only). */
     private val inner: Rect
 
@@ -84,10 +88,10 @@ class BurstSession(
     val merged get() = used.get()
 
     init {
-        val m = (max(loader.uprightW, loader.uprightH) * driftMargin).roundToInt() + (max(this.box.width, this.box.height) * 0.08).roundToInt()
+        val m = (max(imageW, imageH) * driftMargin).roundToInt() + (max(this.box.width, this.box.height) * 0.08).roundToInt()
         frameRect = BoxFrameLoader.clamp(
             Rect(this.box.x - m, this.box.y - m, this.box.width + 2 * m, this.box.height + 2 * m),
-            loader.uprightW, loader.uprightH,
+            imageW, imageH,
         )
         inner = Rect(this.box.x - frameRect.x, this.box.y - frameRect.y, this.box.width, this.box.height)
 
@@ -100,18 +104,26 @@ class BurstSession(
         repeat(workers) { FrameAligner(ref).also { all += it; aligners.trySend(it) } }
     }
 
-    /** Aligns and merges one frame. Safe to call from several coroutines at once. */
-    suspend fun add(file: File) {
+    /** Loads [file] (only [frameRect]) and merges it. Safe to call from several coroutines at once. */
+    suspend fun add(file: File, loader: BoxFrameLoader) {
         val t0 = System.nanoTime()
-        total.incrementAndGet()
         val frame = loader.loadRegion(file, frameRect)
+        addRegion(frame, file.name, t0)
+    }
+
+    /**
+     * Aligns and merges one frame, already cut to [frameRect] (8UC3; released here).
+     * Safe to call from several coroutines at once.
+     */
+    suspend fun addRegion(frame: Mat, name: String, t0: Long = System.nanoTime()) {
+        total.incrementAndGet()
         val t1 = System.nanoTime()
         val innerMat = frame.submat(BoxFrameLoader.clamp(inner, frame.cols(), frame.rows()))
         val ratio = (Project.sharpness(innerMat) / refSharp).toFloat()
         innerMat.release()
         if (ratio < MIN_SHARPNESS) { // motion-blurred: would only soften
             frame.release(); blurry.incrementAndGet()
-            Log.d(TAG, "${file.name}: blurry (${"%.2f".format(ratio)}), load ${ms(t0, t1)} ms")
+            Log.d(TAG, "$name: blurry (${"%.2f".format(ratio)}), load ${ms(t0, t1)} ms")
             return
         }
         val aligner = aligners.receive()
@@ -119,7 +131,7 @@ class BurstSession(
         val t2 = System.nanoTime()
         if (res == null) {
             unmatched.incrementAndGet()
-            Log.d(TAG, "${file.name}: no match, load ${ms(t0, t1)} ms, align ${ms(t1, t2)} ms")
+            Log.d(TAG, "$name: no match, load ${ms(t0, t1)} ms, align ${ms(t1, t2)} ms")
             return
         }
         val w = (min(ratio, 1.5f) * min(ratio, 1.5f)).toDouble()
@@ -137,7 +149,7 @@ class BurstSession(
             used.incrementAndGet()
         }
         res.warped.release(); res.valid.release()
-        Log.d(TAG, "${file.name}: load ${ms(t0, t1)} ms, align ${ms(t1, t2)} ms, merge ${ms(t2, System.nanoTime())} ms")
+        Log.d(TAG, "$name: load ${ms(t0, t1)} ms, align ${ms(t1, t2)} ms, merge ${ms(t2, System.nanoTime())} ms")
     }
 
     /** Average + light unsharp mask (resampling softness only; stronger would amplify noise). */
@@ -154,8 +166,8 @@ class BurstSession(
         val out = Mat()
         avg.convertTo(out, CvType.CV_8UC3) // saturating
         avg.release()
-        val principal = Point((loader.uprightW / 2.0 - box.x) * scale, (loader.uprightH / 2.0 - box.y) * scale)
-        Result(out, loader.focalPx * scale, principal, used.get(), total.get(), blurry.get(), unmatched.get(), scale)
+        val principal = Point((imageW / 2.0 - box.x) * scale, (imageH / 2.0 - box.y) * scale)
+        Result(out, focalPx * scale, principal, used.get(), total.get(), blurry.get(), unmatched.get(), scale)
     }
 
     override fun close() {

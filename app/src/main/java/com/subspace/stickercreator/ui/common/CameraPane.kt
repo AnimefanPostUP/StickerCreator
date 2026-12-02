@@ -122,7 +122,7 @@ fun CameraPane(
 
     CameraPermissionGate {
         Box(Modifier.fillMaxSize().background(Color.Black)) {
-            CameraView(Modifier.fillMaxSize(), highQuality = true) { rig = it }
+            CameraView(Modifier.fillMaxSize(), highQuality = true, lensSwitchEnabled = !shooting && !busy) { rig = it }
 
             Column(Modifier.statusBarsPadding().padding(8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {

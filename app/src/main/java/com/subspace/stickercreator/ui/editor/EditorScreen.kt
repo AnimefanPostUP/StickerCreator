@@ -1,5 +1,13 @@
 package com.subspace.stickercreator.ui.editor
 
+import androidx.compose.material.icons.filled.Bookmarks
+import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.Draw
+import androidx.compose.material.icons.filled.Deblur
+import androidx.compose.material.icons.filled.HighlightAlt
+import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Exposure
 import androidx.compose.material.icons.filled.Contrast
 import androidx.compose.material.icons.filled.DarkMode
@@ -63,7 +71,9 @@ import android.content.Intent
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import android.content.Context
 import androidx.compose.foundation.clickable
+import androidx.compose.material3.RadioButton
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -101,7 +111,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -168,6 +177,10 @@ import kotlin.math.min
 private val DEFAULTS = EditSettings()
 private val PANEL_HEIGHT = 236.dp
 private val TABS = listOf("Select", "Tone", "Color", "Detail", "Ink", "Cutout", "Border", "Presets")
+private val TAB_ICONS = listOf(
+    Icons.Filled.HighlightAlt, Icons.Filled.Exposure, Icons.Filled.Palette, Icons.Filled.Deblur,
+    Icons.Filled.Draw, Icons.Filled.ContentCut, Icons.Filled.BorderOuter, Icons.Filled.Bookmarks,
+)
 private const val SELECT_TAB = 0
 
 /** Selection tool configuration (UI state, shared by all tools). */
@@ -208,6 +221,7 @@ fun EditorScreen(
     val snackbar = remember { SnackbarHostState() }
     var tab by remember { mutableIntStateOf(SELECT_TAB) }
     var savePresetDialog by remember { mutableStateOf(false) }
+    var saveDialog by remember { mutableStateOf(false) }
     val tools = remember { ToolState() }
     val zoom = remember { ZoomState() }
     var background by remember { mutableStateOf(PreviewBackground.CHECKER_LIGHT) }
@@ -242,7 +256,7 @@ fun EditorScreen(
                     if (ui.exporting) {
                         CircularProgressIndicator(Modifier.size(24.dp).padding(end = 4.dp))
                     } else {
-                        IconButton(onClick = vm::export, enabled = ui.preview != null) { Icon(Icons.Filled.Save, "Save PNG") }
+                        IconButton(onClick = { saveDialog = true }, enabled = ui.preview != null && !ui.exporting) { Icon(Icons.Filled.Save, "Save PNG") }
                     }
                 },
             )
@@ -275,9 +289,16 @@ fun EditorScreen(
                     ) { Text(mode.label, maxLines = 1, fontSize = 12.sp) }
                 }
             }
-            PrimaryScrollableTabRow(selectedTabIndex = tab, edgePadding = 4.dp, minTabWidth = 56.dp) {
+            // Icon tabs: all fit on screen; the selected one also shows its name.
+            PrimaryTabRow(selectedTabIndex = tab) {
                 TABS.forEachIndexed { i, t ->
-                    Tab(selected = tab == i, onClick = { tab = i }, text = { Text(t, fontSize = 13.sp) }, modifier = Modifier.height(38.dp))
+                    val selected = tab == i
+                    Tab(selected = selected, onClick = { tab = i }, modifier = Modifier.height(46.dp)) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(TAB_ICONS[i], t, Modifier.size(22.dp))
+                            if (selected) Text(t, fontSize = 9.sp, lineHeight = 10.sp, maxLines = 1)
+                        }
+                    }
                 }
             }
             Column(
@@ -382,22 +403,124 @@ fun EditorScreen(
                         OutlinedButton(onClick = { savePresetDialog = true }, modifier = Modifier.fillMaxWidth().height(36.dp)) {
                             Text("Save current settings as preset", fontSize = 13.sp)
                         }
+                        Spacer(Modifier.height(4.dp))
                         presets.forEach { p ->
-                            Row(
-                                Modifier.fillMaxWidth().height(40.dp).clickable { vm.applyPreset(p) },
-                                verticalAlignment = Alignment.CenterVertically,
+                            // a tappable card per preset: tonal background, ripple, clear "apply" affordance
+                            Surface(
+                                onClick = { vm.applyPreset(p) },
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                shadowElevation = 1.dp,
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
                             ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(p.name, fontSize = 13.sp)
-                                    Text((if (p.builtIn) "Built-in · " else "") + p.settings.mode.label, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Row(
+                                    Modifier.padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(p.name, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                                        Text(
+                                            (if (p.builtIn) "Built-in · " else "") + p.settings.mode.label,
+                                            fontSize = 11.sp,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.7f),
+                                        )
+                                    }
+                                    if (!p.builtIn) {
+                                        IconButton(onClick = { vm.deletePreset(p.name) }) {
+                                            Icon(Icons.Filled.Delete, "Delete preset", Modifier.size(20.dp))
+                                        }
+                                    }
+                                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Apply", Modifier.size(24.dp).padding(end = 2.dp))
                                 }
-                                if (!p.builtIn) IconButton(onClick = { vm.deletePreset(p.name) }) { Icon(Icons.Filled.Delete, "Delete preset", Modifier.size(18.dp)) }
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    if (ui.exporting) {
+        AlertDialog(
+            onDismissRequest = {}, // runs to the end
+            title = { Text("Saving sticker…") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    LinearProgressIndicator(progress = { ui.exportProgress }, modifier = Modifier.fillMaxWidth())
+                    Text(ui.exportStep, fontSize = 13.sp)
+                }
+            },
+            confirmButton = {},
+        )
+    }
+    ui.exportResult?.let { r ->
+        val uri = r.uri
+        AlertDialog(
+            onDismissRequest = vm::clearExportResult,
+            title = { Text(if (uri != null) "Saved ✓" else "Export failed") },
+            text = {
+                Text(
+                    if (uri != null) "${r.width} × ${r.height} px PNG saved to Pictures/StickerCreator."
+                    else "The sticker could not be saved: ${r.error}",
+                )
+            },
+            confirmButton = { TextButton(onClick = vm::clearExportResult) { Text("OK") } },
+            dismissButton = {
+                if (uri != null) {
+                    Row {
+                        TextButton(onClick = {
+                            vm.clearExportResult()
+                            val send = Intent(Intent.ACTION_SEND).apply {
+                                type = "image/png"
+                                putExtra(Intent.EXTRA_STREAM, uri)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            ctx.startActivity(Intent.createChooser(send, "Share sticker"))
+                        }) { Text("Share") }
+                        TextButton(onClick = {
+                            vm.clearExportResult()
+                            val view = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(uri, "image/png")
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            runCatching { ctx.startActivity(view) }
+                        }) { Text("Open") }
+                    }
+                }
+            },
+        )
+    }
+
+    if (saveDialog) {
+        val prefs = remember { ctx.getSharedPreferences("export", Context.MODE_PRIVATE) }
+        var width by remember { mutableIntStateOf(prefs.getInt("width", 1024)) } // 0 = original
+        AlertDialog(
+            onDismissRequest = { saveDialog = false },
+            title = { Text("Save sticker") },
+            text = {
+                Column {
+                    Text("Width (height follows the shape)", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    for (w in listOf(512, 1024, 2048, 4096, 0)) {
+                        Row(
+                            Modifier.fillMaxWidth().clickable { width = w }.padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(selected = width == w, onClick = { width = w })
+                            Text(if (w == 0) "Original (as rendered)" else "$w px")
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    prefs.edit().putInt("width", width).apply()
+                    saveDialog = false
+                    vm.export(width.takeIf { it > 0 })
+                }) { Text("Save PNG") }
+            },
+            dismissButton = { TextButton(onClick = { saveDialog = false }) { Text("Cancel") } },
+        )
     }
 
     if (savePresetDialog) {
