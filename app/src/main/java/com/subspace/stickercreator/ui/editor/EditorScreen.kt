@@ -1,5 +1,18 @@
 package com.subspace.stickercreator.ui.editor
 
+import androidx.compose.runtime.key
+import androidx.compose.material.icons.filled.AddCircleOutline
+import androidx.compose.material.icons.filled.RemoveCircleOutline
+import androidx.compose.material.icons.filled.CropFree
+import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material.icons.filled.Gesture
+import androidx.compose.material.icons.filled.Polyline
+import androidx.compose.material.icons.filled.Brush
+import androidx.compose.material.icons.filled.FormatPaint
+import androidx.compose.material.icons.filled.Category
+import androidx.compose.material.icons.filled.CropSquare
+import androidx.compose.material.icons.filled.AutoFixNormal
+import androidx.compose.ui.graphics.vector.ImageVector
 import com.subspace.stickercreator.ui.common.CompareState
 import com.subspace.stickercreator.ui.common.CompareHandle
 import com.subspace.stickercreator.ui.common.drawCompare
@@ -82,6 +95,7 @@ import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
@@ -122,6 +136,7 @@ import com.subspace.stickercreator.ui.common.zoomAndTools
 import kotlin.math.min
 
 private val DEFAULTS = EditSettings()
+private val PANEL_HEIGHT = 236.dp
 private val TABS = listOf("Select", "Tone", "Color", "Ink", "Cutout", "Border", "Presets")
 private const val SELECT_TAB = 0
 
@@ -132,6 +147,8 @@ private class ToolState {
     var brush by mutableStateOf(BrushKind.PAINT)
     var radius by mutableFloatStateOf(0.015f)
     var smart by mutableStateOf(true)
+    /** Refine brush: Outline cleanup limited to the stroke. */
+    var refineCleanup by mutableStateOf(false)
     /** In-progress lasso / brush stroke, normalized image coordinates. */
     val stroke: SnapshotStateList<Offset> = mutableStateListOf()
     /** Polygon vertices placed so far, normalized. */
@@ -141,6 +158,7 @@ private class ToolState {
         tool = tool, mode = mode,
         points = points.flatMap { listOf(it.x, it.y) },
         smart = smart, brush = brush, radius = radius,
+        cleanup = tool == SelectTool.BRUSH && brush == BrushKind.REFINE && refineCleanup,
     )
 }
 
@@ -182,7 +200,7 @@ fun EditorScreen(
                     IconButton(onClick = vm::undo, enabled = ui.canUndo) { Icon(Icons.AutoMirrored.Filled.Undo, "Undo") }
                     IconButton(onClick = vm::redo, enabled = ui.canRedo) { Icon(Icons.AutoMirrored.Filled.Redo, "Redo") }
                     IconButton(onClick = { vm.prepareForShots(onAddShots) }) {
-                        Icon(Icons.Filled.AddAPhoto, "Add shots (remove glare, fix colors)")
+                        Icon(Icons.Filled.AddAPhoto, "Remove glare (add shots with other light)")
                     }
                     ui.exportedUri?.let { uri ->
                         IconButton(onClick = {
@@ -236,7 +254,8 @@ fun EditorScreen(
                 }
             }
             Column(
-                Modifier.fillMaxWidth().heightIn(max = 236.dp).verticalScroll(rememberScrollState())
+                // Fixed height: switching tabs never resizes the canvas; longer tabs scroll.
+                Modifier.fillMaxWidth().height(PANEL_HEIGHT).verticalScroll(key(tab) { rememberScrollState() })
                     .padding(horizontal = 12.dp, vertical = 4.dp),
             ) {
                 val set: (EditSettings.() -> EditSettings) -> Unit = { f -> vm.updateSettings { it.f() } }
@@ -260,6 +279,12 @@ fun EditorScreen(
                         CompactSlider("Ink threshold", s.inkThreshold, 0.05f..0.95f, DEFAULTS.inkThreshold, { v -> set { copy(inkThreshold = v) } }, commit)
                         CompactSlider("Edge softness", s.inkSoftness, 0.005f..0.3f, DEFAULTS.inkSoftness, { v -> set { copy(inkSoftness = v) } }, commit)
                         CompactSlider("Line smoothing", s.lineSmoothing, 0f..1f, DEFAULTS.lineSmoothing, { v -> set { copy(lineSmoothing = v) } }, commit)
+                        CompactSlider("Ink overlay", s.inkOverlay, 0f..1f, DEFAULTS.inkOverlay, { v -> set { copy(inkOverlay = v) } }, commit)
+                        Text(
+                            "Ink overlay (Color / High contrast): the smooth line-art ink is multiplied onto the " +
+                                "colors – crisp, dark outlines, colors stay. Uses threshold, softness, smoothing and ink color.",
+                            fontSize = 10.sp, lineHeight = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                         CompactToggle("Line art: transparent paper", s.lineArtTransparentPaper) { v ->
                             vm.edit { it.copy(settings = it.settings.copy(lineArtTransparentPaper = v)) }
                         }
@@ -326,12 +351,12 @@ fun EditorScreen(
 @Composable
 private fun SelectPanel(ui: EditorViewModel.Ui, tools: ToolState, vm: EditorViewModel) {
     val s = ui.doc.settings
-    ChipRow {
-        SelectMode.entries.forEach { m -> SmallChip(m.label, tools.mode == m) { tools.mode = m } }
-    }
-    ChipRow {
+    // Mode | tool, as icon buttons in one row
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        SelectMode.entries.forEach { m -> ToolButton(m.icon, m.label, tools.mode == m, m.tint) { tools.mode = m } }
+        Box(Modifier.padding(horizontal = 6.dp).width(1.dp).height(32.dp).background(MaterialTheme.colorScheme.outlineVariant))
         SelectTool.entries.filter { it.isPointerTool }.forEach { t ->
-            SmallChip(t.label, tools.tool == t) {
+            ToolButton(t.icon, t.label, tools.tool == t) {
                 tools.tool = t
                 tools.polygon.clear()
             }
@@ -339,8 +364,13 @@ private fun SelectPanel(ui: EditorViewModel.Ui, tools: ToolState, vm: EditorView
     }
     when (tools.tool) {
         SelectTool.BRUSH -> {
-            ChipRow { BrushKind.entries.forEach { k -> SmallChip(k.label, tools.brush == k) { tools.brush = k } } }
+            Row(Modifier.fillMaxWidth()) {
+                BrushKind.entries.forEach { k -> ToolButton(k.icon, k.label, tools.brush == k) { tools.brush = k } }
+            }
             CompactSlider("Brush size", tools.radius * 100f, 0.3f..8f, 1.5f, { tools.radius = it / 100f }, {}, "%.1f")
+            if (tools.brush == BrushKind.REFINE) {
+                CompactToggle("Cleanup: outline cleanup only where you brush", tools.refineCleanup) { tools.refineCleanup = it }
+            }
         }
         SelectTool.LASSO, SelectTool.POLYGON -> {
             CompactToggle("Smart: keep only the drawing inside", tools.smart) { tools.smart = it }
@@ -369,7 +399,11 @@ private fun SelectPanel(ui: EditorViewModel.Ui, tools: ToolState, vm: EditorView
                 BrushKind.PAINT -> "Paint the selection directly."
                 BrushKind.ELEMENT -> "Brush over lines, dots or strokes to add/remove them whole."
                 BrushKind.PAPER -> "Brush over white areas: enclosed paper is toggled whole, ink stays untouched."
-                BrushKind.REFINE -> "Fine-tune edges: only paper under the brush changes, pixel by pixel; reaches narrow corners."
+                BrushKind.REFINE -> if (tools.refineCleanup) {
+                    "Brush over an area: color splats outside the black outline and narrow paper gaps there are removed; the rest stays."
+                } else {
+                    "Fine-tune edges: only paper under the brush changes, pixel by pixel; reaches narrow corners."
+                }
             }
         },
         fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -407,7 +441,7 @@ private fun LastStepPanel(ui: EditorViewModel.Ui, vm: EditorViewModel) {
     if (!last.isAdjustable) return
     val s = ui.doc.settings
     val name = when (last.tool) {
-        SelectTool.BRUSH -> "Brush · ${last.brush.label}"
+        SelectTool.BRUSH -> "Brush · ${last.brush.label}" + if (last.cleanup) " cleanup" else ""
         else -> last.tool.label
     }
     Surface(
@@ -616,6 +650,51 @@ private fun ChipRow(content: @Composable () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
     ) { content() }
 }
+
+/** Compact tool button: icon with a tiny caption, highlighted when selected. */
+@Composable
+private fun ToolButton(icon: ImageVector, label: String, selected: Boolean, tint: Color? = null, onClick: () -> Unit) {
+    val bg = if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent
+    val fg = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+    Column(
+        Modifier.width(48.dp).clip(RoundedCornerShape(10.dp)).background(bg).clickable(onClick = onClick).padding(vertical = 3.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Icon(icon, label, Modifier.size(22.dp), tint = if (selected && tint != null) tint else fg)
+        Text(label, fontSize = 9.sp, lineHeight = 10.sp, maxLines = 1, color = fg)
+    }
+}
+
+private val SelectMode.icon: ImageVector
+    get() = when (this) {
+        SelectMode.NEW -> Icons.Filled.CropFree
+        SelectMode.ADD -> Icons.Filled.AddCircleOutline
+        SelectMode.SUBTRACT -> Icons.Filled.RemoveCircleOutline
+    }
+
+private val SelectMode.tint: Color
+    get() = when (this) {
+        SelectMode.NEW -> Color(0xFF2962FF)
+        SelectMode.ADD -> Color(0xFF00A844)
+        SelectMode.SUBTRACT -> Color(0xFFE0102E)
+    }
+
+private val SelectTool.icon: ImageVector
+    get() = when (this) {
+        SelectTool.AUTO -> Icons.Filled.TouchApp
+        SelectTool.LASSO -> Icons.Filled.Gesture
+        SelectTool.POLYGON -> Icons.Filled.Polyline
+        SelectTool.BRUSH -> Icons.Filled.Brush
+        SelectTool.CLEANUP -> Icons.Filled.CleaningServices
+    }
+
+private val BrushKind.icon: ImageVector
+    get() = when (this) {
+        BrushKind.PAINT -> Icons.Filled.FormatPaint
+        BrushKind.ELEMENT -> Icons.Filled.Category
+        BrushKind.PAPER -> Icons.Filled.CropSquare
+        BrushKind.REFINE -> Icons.Filled.AutoFixNormal
+    }
 
 @Composable
 private fun SmallChip(label: String, selected: Boolean, onClick: () -> Unit) {

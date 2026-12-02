@@ -89,8 +89,7 @@ fun ScanScreen(
         BackHandler { if (ui.hasReference) vm.closeCamera() else onBack() }
         CameraPane(
             title = if (ui.hasReference) "Shot ${ui.frames + 2}" else "Reference shot",
-            hint = if (ui.hasReference && ui.detailMode) "Detail mode: move closer to a part of the drawing (keep some lines in view); sharper areas are merged in."
-            else if (ui.hasReference) "Change the light or the angle a bit, keep the whole drawing in view."
+            hint = if (ui.hasReference) "Move the light (or tilt the phone) so the reflections move elsewhere; keep the whole drawing in view."
             else "Lay the paper flat and fit the whole drawing in the frame. This shot defines the geometry.",
             busy = ui.busy,
             onShot = vm::onShot,
@@ -121,7 +120,7 @@ fun ScanScreen(
 
     Column(Modifier.fillMaxSize()) {
         TopAppBar(
-            title = { Text("Refine · ${ui.frames + 1} shots", fontSize = 18.sp) },
+            title = { Text("Remove glare · ${ui.frames + 1} shots", fontSize = 18.sp) },
             navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
             actions = {
                 IconToggleButton(compare, { compare = it }, enabled = ui.reference != null) {
@@ -179,7 +178,6 @@ fun ScanScreen(
                     "Glare rejection", ui.glare, 0f..1f, 0.6f,
                     onChange = vm::setGlareLive, onCommit = vm::commitGlare,
                 )
-                CompactToggle("Detail mode: close-ups add detail", ui.detailMode, vm::setDetailMode)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = vm::discardLast, enabled = ui.frames > 0 && !ui.busy,

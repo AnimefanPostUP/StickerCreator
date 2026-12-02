@@ -51,21 +51,26 @@ editor's selection tells alignment and the paper-light estimate where the drawin
   "Show removed area in red" view rendered by the shader; before/after compare bar.
 - New photos and imports go through a crop/rotate step first ("Fit drawing" suggests a crop).
 
-### Scan mode (multi-frame)
+### Detail burst (`scan/BurstStacker.kt`, `ui/burst/`)
 
-1. **Reference**: one full shot. It is lens-undistorted (Camera2 calibration, or the camera's
-   hardware correction when available) and **perspective-corrected from gravity** (IMU) into a
-   top-down view, assuming the paper lies flat.
-2. **Frames**: captured automatically whenever gyro and accelerometer say the phone is still.
-   Move the light and tilt the phone between shots.
-3. Each frame: undistort → ORB + RANSAC homography onto the reference → per-tile phase-correlation
-   refinement on detailed tiles (smooth displacement field) → paper flat-field → stack.
-4. **Stack**: running sums only (like a sensor accumulating light): a plain average plus a
-   glare-rejecting soft minimum; the soft-min value is used only where glare was present.
-5. **Detail mode** (toggle): every frame is weighted per pixel by local sharpness, so close-ups
-   of parts of the drawing add detail where they are sharper than the reference.
-6. **Checkpoints** every 3 frames (`stack.bin`, previous one kept as `stack.bin.prev`); sessions
-   can be resumed from the home screen.
+Hold the phone still; 8–20 frames are taken back to back (saved as JPEGs immediately). The
+sharpest frame is upscaled (up to 2x, max 3600 px); every other frame is aligned onto it
+(homography + dense flow) and resampled once from its own pixels onto that finer grid. Natural
+hand tremor means the frames sample between each other's pixels, so the average recovers detail
+and removes noise (multi-frame super-resolution). Motion-blurred frames are skipped. The result
+is gravity angle-corrected and becomes the project's high-resolution reference.
+
+### Remove glare (`scan/RobustStack.kt`)
+
+1. **Reference**: a burst result, single photo or import (undistorted, gravity-rectified).
+2. **Shots** with the light moved: each is undistorted (bicubic) → ORB + RANSAC homography →
+   dense optical flow (DIS, lighting-normalized, smoothed, used only if it lowers the error) →
+   **one** bicubic resampling → paper flat-field. Kept compactly in native memory (as many as
+   fit ~360 MB; beyond that the best-weighted ones).
+3. Per pixel: the lower median of all shots' brightness is the anchor. The reference stays
+   wherever it is not the bright outlier, so its detail is kept; where it is (glare), it is
+   replaced (feathered) by the mean of the shots that are not glare at that spot.
+4. source.jpg remembers which shots it was computed from, so reopening is instant.
 
 ## Status / next steps
 

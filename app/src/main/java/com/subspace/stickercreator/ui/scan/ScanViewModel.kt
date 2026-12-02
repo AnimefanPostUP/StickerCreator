@@ -70,7 +70,7 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
                         phase = if (p.hasReference) Phase.REVIEW else Phase.CAMERA,
                         glare = p.manifest.glareRejection,
                         detailMode = p.manifest.detailMode,
-                        message = if (p.hasReference) "Add shots with different light or angle to remove glare and even out colors."
+                        message = if (p.hasReference) "Add shots with the light moved: wherever the reference shows a reflection, a clean shot replaces it."
                         else "",
                     )
                 }
@@ -175,12 +175,10 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() {
         val p = project ?: return
         project = null
-        // Make reopening fast: persist the stack if frames were added since the last checkpoint.
-        // (Off the main thread: the checkpoint is ~100 MB.)
+        // Release the (large, native) frame stack once any frame still being processed is done.
         Thread {
             kotlinx.coroutines.runBlocking {
-                mutex.withLock { // wait for any frame still being processed
-                    runCatching { if (p.manifest.checkpointFrames != p.manifest.frames.size) p.checkpoint() }
+                mutex.withLock {
                     p.close()
                 }
             }

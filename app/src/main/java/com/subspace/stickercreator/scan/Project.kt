@@ -45,8 +45,12 @@ data class ProjectManifest(
     /** Extra frames stacked onto the reference (the reference itself is not listed). */
     val frames: List<FrameRecord> = emptyList(),
     val nextFrameId: Int = 1,
-    /** How many of [frames] are contained in stack.bin. */
+    /** (legacy, unused) */
     val checkpointFrames: Int = 0,
+    /** Frames merged into the reference by a detail burst (0 = single photo / import). */
+    val burstFrames: Int = 0,
+    /** Identifies what source.jpg was computed from, so reopening can reuse it. */
+    val sourceKey: String? = null,
     val rejected: Int = 0,
     /** Incremented whenever source.jpg changes, so the editor knows to reload. */
     val version: Int = 0,
@@ -59,13 +63,12 @@ data class ProjectManifest(
  *  - manifest.json        metadata, frame log, editor state (settings + selection ops)
  *  - reference.jpg        the global reference (undistorted, perspective-corrected)
  *  - frames/f_N.png       every extra frame, already aligned to the reference (+ _v validity)
- *  - stack.bin(.prev)     accumulator checkpoint + previous one as backup
  *  - source.jpg           current best image = what the editor works on
  *  - mask.png             the editor's selection: tells stacking what the important part is
  *  - preview.jpg          thumbnail
  *
- * Because aligned frames are kept, the last frame can be discarded exactly and the whole stack
- * can be rebuilt (e.g. with a different glare setting); the checkpoint just makes reopening fast.
+ * Because aligned frames are kept, the last frame can be discarded exactly and the stack can be
+ * recomputed (e.g. with a different glare setting) at any time.
  * Not thread safe: callers serialize access.
  */
 class Project private constructor(val dir: File, manifest: ProjectManifest) : AutoCloseable {
@@ -75,15 +78,12 @@ class Project private constructor(val dir: File, manifest: ProjectManifest) : Au
     private var reference: Mat? = null
     private var refIllum: Mat? = null
     private var aligner: FrameAligner? = null
-    private var acc: StackAccumulator? = null
     private var focus: Mat? = null
     private var focusLoaded = false
     private val undistortCache = UndistortCache()
-    private var lastFrame: CachedFrame? = null
-
-    private class CachedFrame(val id: Int, val flat: Mat, val valid: Mat, val weight: Float, val detail: Mat?) {
-        fun release() { flat.release(); valid.release(); detail?.release() }
-    }
+    /** Per-pixel robust stack (frames kept in native memory); null = not loaded yet. */
+    private var robust: RobustStack? = null
+    private var resultCache: Pair<String, Bitmap>? = null
 
     data class Outcome(val accepted: Boolean, val message: String)
 
@@ -109,10 +109,31 @@ class Project private constructor(val dir: File, manifest: ProjectManifest) : Au
         saveReference(LinearColor.bitmapToRgb8(scaled), lens = null, tilt = 0f, rotation = null)
     }
 
-    private fun saveReference(img0: Mat, lens: LensCalibration?, tilt: Float, rotation: List<Float>?) {
+    /**
+     * Detail burst result (upright, full resolution) -> lens is already handled by the caller;
+     * applies the gravity angle correction and keeps up to [BURST_MAX] px.
+     */
+    fun setReferenceFromBurst(img0: Mat, focalPx: Double, motion: MotionSnapshot, lens: LensCalibration, frames: Int): Outcome {
         var img = img0
-        if (max(img.cols(), img.rows()) > PROJECT_MAX) {
-            val s = PROJECT_MAX.toDouble() / max(img.cols(), img.rows())
+        var tilt = 0f
+        PerspectiveCorrection.rectify(img, motion.gravity, focalPx)?.let {
+            img.release(); img = it.image; tilt = it.tiltDeg
+        }
+        saveReference(img, lens, tilt, motion.rotation?.toList(), maxSize = BURST_MAX, burstFrames = frames)
+        return Outcome(true, "High-resolution picture from $frames frames (${manifest.refWidth} x ${manifest.refHeight}).")
+    }
+
+    private fun saveReference(
+        img0: Mat,
+        lens: LensCalibration?,
+        tilt: Float,
+        rotation: List<Float>?,
+        maxSize: Int = PROJECT_MAX,
+        burstFrames: Int = manifest.burstFrames,
+    ) {
+        var img = img0
+        if (max(img.cols(), img.rows()) > maxSize) {
+            val s = maxSize.toDouble() / max(img.cols(), img.rows())
             val r = Mat()
             Imgproc.resize(img, r, Size(img.cols() * s, img.rows() * s), 0.0, 0.0, Imgproc.INTER_AREA)
             img.release(); img = r
@@ -125,7 +146,7 @@ class Project private constructor(val dir: File, manifest: ProjectManifest) : Au
         manifest = manifest.copy(
             refWidth = img.cols(), refHeight = img.rows(), lens = lens, tiltCorrectedDeg = tilt,
             referenceRotation = rotation, referenceSharpness = sharpness(img),
-            frames = emptyList(), checkpointFrames = 0, rejected = 0,
+            frames = emptyList(), checkpointFrames = 0, rejected = 0, burstFrames = burstFrames,
         )
         writeSource()
     }
@@ -133,7 +154,9 @@ class Project private constructor(val dir: File, manifest: ProjectManifest) : Au
     // ---------------- frames ----------------
 
     fun addFrame(raw: Bitmap, rotationDegrees: Int, motion: MotionSnapshot, lens: LensCalibration): Outcome {
-        val (img, _) = preprocess(raw, rotationDegrees, lens)
+        // Frames are kept at (up to) the reference's resolution, so a high-resolution reference
+        // from a detail burst is matched with as much detail as the camera gives.
+        val (img, _) = preprocess(raw, rotationDegrees, lens, max(PROJECT_MAX, max(manifest.refWidth, manifest.refHeight)))
         val angle = motion.angleTo(manifest.referenceRotation?.toFloatArray())
         val sharp = sharpness(img)
         val (res, fail) = ensureAligner().align(img)
@@ -143,9 +166,11 @@ class Project private constructor(val dir: File, manifest: ProjectManifest) : Au
             writeManifest()
             return Outcome(false, fail?.reason ?: "Alignment failed")
         }
-        val a = ensureStack()
         val refSharp = manifest.referenceSharpness.takeIf { it > 0 } ?: sharp
-        val weight = (sharp / refSharp).toFloat().coerceIn(0.25f, 1f) *
+        // Blurrier than the reference (motion / focus blur) counts much less: averaging it in
+        // would soften the result.
+        val sharpRatio = (sharp / refSharp).toFloat().coerceIn(0f, 1f)
+        val weight = (sharpRatio * sharpRatio).coerceAtLeast(0.05f) *
             (0.4f + 0.6f * motion.score) *
             (res.inliers / 200f).coerceIn(0.4f, 1f)
 
@@ -154,36 +179,34 @@ class Project private constructor(val dir: File, manifest: ProjectManifest) : Au
         BitmapIO.savePng(LinearColor.rgb8ToBitmap(res.warped), File(fd, "f_$id.png"))
         BitmapIO.savePng(LinearColor.maskToBitmap(res.valid), File(fd, "f_${id}_v.png"))
 
-        val flat = flatFor(res.warped)
-        val detail = detailWeights(res.warped, res.valid)
-        a.add(flat, res.valid, weight, manifest.glareRejection, detail = detail)
-        res.warped.release()
-        lastFrame?.release()
-        lastFrame = CachedFrame(id, flat, res.valid, weight, detail)
+        val rec = FrameRecord(id, System.currentTimeMillis(), weight, res.inliers, if (res.refined) 1 else 0, angle)
+        robust?.let { rs ->
+            if (rs.size >= maxFrames()) {
+                // full: drop the weakest extra frame (it stays on disk)
+                val weakest = manifest.frames.filter { it.id in rs.ids }.minByOrNull { it.weight }
+                if (weakest != null && weakest.weight < weight) rs.remove(weakest.id)
+            }
+            if (rs.size < maxFrames()) {
+                val flat = flatFor(res.warped)
+                rs.add(robustFrame(id, res.warped, flat, res.valid.clone(), weight))
+                flat.release()
+            }
+        }
+        res.warped.release(); res.valid.release()
 
-        val rec = FrameRecord(id, System.currentTimeMillis(), weight, res.inliers, res.tilesRefined, angle)
         manifest = manifest.copy(frames = manifest.frames + rec, nextFrameId = id + 1)
-        if (manifest.frames.size - manifest.checkpointFrames >= CHECKPOINT_EVERY) checkpoint()
         writeSource()
-        return Outcome(true, "Frame added · ${res.inliers} matches · ${res.tilesRefined}/${res.tilesTotal} tiles refined")
+        return Outcome(true, "Frame added · ${res.inliers} matches · ${if (res.refined) "fine-aligned" else "no fine alignment needed"}")
     }
 
     /** Removes the most recent frame and everything it contributed. */
     fun discardLast(): Boolean {
         val last = manifest.frames.lastOrNull() ?: return false
-        val a = ensureStack()
         manifest = manifest.copy(frames = manifest.frames.dropLast(1))
-        val lf = lastFrame
-        if (lf != null && lf.id == last.id) {
-            a.add(lf.flat, lf.valid, lf.weight, manifest.glareRejection, sign = -1f, detail = lf.detail) // exact inverse
-            lf.release()
-            lastFrame = null
-        } else {
-            rebuild()
-        }
+        // (if the stack was full, a frame that was left out may fit again: reload)
+        if (manifest.frames.size + 1 >= maxFrames()) { robust?.close(); robust = null } else robust?.remove(last.id)
         File(dir, "$FRAMES/f_${last.id}.png").delete()
         File(dir, "$FRAMES/f_${last.id}_v.png").delete()
-        if (manifest.checkpointFrames > manifest.frames.size) checkpoint()
         writeSource()
         return true
     }
@@ -192,17 +215,14 @@ class Project private constructor(val dir: File, manifest: ProjectManifest) : Au
     fun restack(glare: Float) {
         manifest = manifest.copy(glareRejection = glare)
         if (manifest.frames.isEmpty()) { writeManifest(); return }
-        rebuild()
-        checkpoint()
         writeSource()
     }
 
     /** Switches detail mode (per-pixel sharpness weighting) and rebuilds the stack. */
     fun setDetailMode(on: Boolean) {
         manifest = manifest.copy(detailMode = on)
+        robust?.close(); robust = null // sharpness maps depend on the mode
         if (manifest.frames.isEmpty()) { writeManifest(); return }
-        rebuild()
-        checkpoint()
         writeSource()
     }
 
@@ -229,7 +249,7 @@ class Project private constructor(val dir: File, manifest: ProjectManifest) : Au
         File(dir, MASK).delete()
         focus?.release(); focus = null; focusLoaded = false
         val m = manifest
-        saveReference(cropped, m.lens, m.tiltCorrectedDeg, m.referenceRotation)
+        saveReference(cropped, m.lens, m.tiltCorrectedDeg, m.referenceRotation, maxSize = max(cropped.cols(), cropped.rows()))
         return true
     }
 
@@ -245,22 +265,33 @@ class Project private constructor(val dir: File, manifest: ProjectManifest) : Au
 
     fun resultBitmap(): Bitmap {
         if (manifest.frames.isEmpty()) return LinearColor.rgb8ToBitmap(referenceMat())
-        val lin = ensureStack().result()
+        val key = resultKey()
+        resultCache?.let { (k, b) -> if (k == key && !b.isRecycled) return b }
+        // Reopened project: source.jpg already holds exactly this result.
+        val src = File(dir, SOURCE)
+        if (manifest.sourceKey == key && src.exists()) {
+            runCatching { BitmapIO.decode(src, Int.MAX_VALUE) }.getOrNull()?.let {
+                resultCache = key to it
+                return it
+            }
+        }
+        val lin = ensureRobust().result(manifest.glareRejection)
         Core.multiply(lin, refIllumination(), lin)
         val rgb = LinearColor.linearToSrgb8(lin)
         lin.release()
-        return LinearColor.rgb8ToBitmap(rgb).also { rgb.release() }
+        return LinearColor.rgb8ToBitmap(rgb).also { rgb.release(); resultCache = key to it }
     }
 
+    /** Shots per cell (only once the stack is loaded; null before that or without extra shots). */
     fun coverage(cols: Int, rows: Int): FloatArray? =
-        if (manifest.frames.isEmpty()) null else ensureStack().coverage(cols, rows)
+        if (manifest.frames.isEmpty()) null else robust?.coverage(cols, rows)
 
-    fun checkpoint() {
-        val a = acc ?: return
-        a.save(File(dir, STACK))
-        manifest = manifest.copy(checkpointFrames = manifest.frames.size)
-        writeManifest()
-    }
+    private fun resultKey() = listOf(
+        manifest.frames.map { it.id }, manifest.glareRejection, manifest.detailMode,
+        manifest.refWidth, manifest.refHeight, maxFrames(),
+    ).toString()
+
+    private fun maxFrames() = RobustStack.maxFrames(manifest.refWidth, manifest.refHeight)
 
     // ---------------- internals ----------------
 
@@ -296,11 +327,11 @@ class Project private constructor(val dir: File, manifest: ProjectManifest) : Au
     private fun ensureAligner(): FrameAligner = aligner ?: FrameAligner(referenceMat(), focusMask()).also { aligner = it }
 
     /**
-     * Detail mode: weight = (local sharpness + noise floor)^2. Sharp shots (close-ups, in focus,
-     * no motion blur) dominate wherever they are sharper; flat paper areas stay evenly weighted.
-     * Near a frame's edge the weight drops to zero (the black border would look "sharp").
+     * Sharpness = blurred |Laplacian| + noise floor, capped (so one crisp highlight edge or noisy
+     * frame cannot dominate), 0 near the frame edge. 32FC1 in 0..[DETAIL_CAP], or null when
+     * detail mode is off.
      */
-    private fun detailWeights(rgb8: Mat, valid: Mat?): Mat? {
+    private fun detailBase(rgb8: Mat, valid: Mat?): Mat? {
         if (!manifest.detailMode) return null
         val gray = Mat()
         Imgproc.cvtColor(rgb8, gray, Imgproc.COLOR_RGB2GRAY)
@@ -310,8 +341,7 @@ class Project private constructor(val dir: File, manifest: ProjectManifest) : Au
         Core.absdiff(lap, Scalar(0.0), lap)
         Imgproc.GaussianBlur(lap, lap, Size(0.0, 0.0), 3.0)
         Core.add(lap, Scalar(6.0), lap)
-        Core.multiply(lap, lap, lap)
-        Core.multiply(lap, Scalar(1.0 / 400.0), lap) // keep magnitudes moderate
+        Core.min(lap, Scalar(DETAIL_CAP), lap)
         if (valid != null) {
             val inner = Mat()
             val k = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(33.0, 33.0))
@@ -323,6 +353,51 @@ class Project private constructor(val dir: File, manifest: ProjectManifest) : Au
         return lap
     }
 
+    /** Loads (lazily) the reference + the best frames that fit the memory budget. */
+    private fun ensureRobust(): RobustStack {
+        robust?.let { return it }
+        val ref = referenceMat()
+        val rs = RobustStack(ref.cols(), ref.rows())
+        val flat = flatFor(ref)
+        rs.add(robustFrame(-1, ref, flat, null, 1f))
+        flat.release()
+        val chosen = manifest.frames.sortedByDescending { it.weight }.take(maxFrames() - 1).map { it.id }.toSet()
+        for (r in manifest.frames) {
+            if (r.id !in chosen) continue
+            val (rgb, valid) = loadFrame(r) ?: continue
+            val f = flatFor(rgb)
+            rs.add(robustFrame(r.id, rgb, f, valid, r.weight))
+            rgb.release(); f.release()
+        }
+        robust = rs
+        return rs
+    }
+
+    /** [valid] is taken over by the frame. */
+    private fun robustFrame(id: Int, rgb8: Mat, flat: Mat, valid: Mat?, weight: Float): RobustStack.Frame {
+        val scaled = Mat()
+        val inv = 1.0 / RobustStack.RANGE
+        Core.multiply(flat, Scalar(inv, inv, inv), scaled)
+        val flat8 = LinearColor.linearToSrgb8(scaled)
+        scaled.release()
+        val detail8 = detailBase(rgb8, valid)?.let { d -> Mat().also { d.convertTo(it, CvType.CV_8UC1); d.release() } }
+        return RobustStack.Frame(id, flat8, valid, weight, detail8)
+    }
+
+    /** Stored aligned frame -> (rgb8, valid) or null if its files are missing. */
+    private fun loadFrame(r: FrameRecord): Pair<Mat, Mat>? {
+        val fImg = File(dir, "$FRAMES/f_${r.id}.png")
+        val fVal = File(dir, "$FRAMES/f_${r.id}_v.png")
+        if (!fImg.exists() || !fVal.exists()) return null
+        val rgb = LinearColor.bitmapToRgb8(BitmapIO.decode(fImg, Int.MAX_VALUE))
+        val rgba = Mat()
+        Utils.bitmapToMat(BitmapIO.decode(fVal, Int.MAX_VALUE), rgba)
+        val valid = Mat()
+        Imgproc.cvtColor(rgba, valid, Imgproc.COLOR_RGBA2GRAY)
+        rgba.release()
+        return rgb to valid
+    }
+
     /** rgb8 in reference geometry -> flat-fielded linear frame (paper = 1). */
     private fun flatFor(rgb8: Mat): Mat {
         val lin = LinearColor.srgb8ToLinear(rgb8)
@@ -330,65 +405,18 @@ class Project private constructor(val dir: File, manifest: ProjectManifest) : Au
         return PaperIllumination.flatten(lin, illum, 1f).also { lin.release(); illum.release() }
     }
 
-    private fun ensureStack(): StackAccumulator {
-        acc?.let { return it }
-        val ref = referenceMat()
-        val loaded = StackAccumulator.load(File(dir, STACK))
-        val cp = manifest.checkpointFrames
-        if (loaded != null && loaded.width == ref.cols() && loaded.height == ref.rows() &&
-            loaded.frames == cp + 1 && cp <= manifest.frames.size
-        ) {
-            acc = loaded
-            // Frames added after the last checkpoint are replayed from disk.
-            manifest.frames.drop(cp).forEach { replay(loaded, it) }
-        } else {
-            rebuild()
-        }
-        return acc!!
-    }
-
-    private fun rebuild() {
-        lastFrame?.release()
-        lastFrame = null
-        val ref = referenceMat()
-        val a = StackAccumulator(ref.cols(), ref.rows())
-        val valid = Mat(ref.rows(), ref.cols(), CvType.CV_8UC1, Scalar(255.0))
-        val flat = flatFor(ref)
-        val detail = detailWeights(ref, null)
-        a.add(flat, valid, 1f, manifest.glareRejection, detail = detail)
-        flat.release(); valid.release(); detail?.release()
-        manifest.frames.forEach { replay(a, it) }
-        acc = a
-    }
-
-    private fun replay(a: StackAccumulator, r: FrameRecord) {
-        val fImg = File(dir, "$FRAMES/f_${r.id}.png")
-        val fVal = File(dir, "$FRAMES/f_${r.id}_v.png")
-        if (!fImg.exists() || !fVal.exists()) return
-        val rgb = LinearColor.bitmapToRgb8(BitmapIO.decode(fImg, Int.MAX_VALUE))
-        val rgba = Mat()
-        Utils.bitmapToMat(BitmapIO.decode(fVal, Int.MAX_VALUE), rgba)
-        val valid = Mat()
-        Imgproc.cvtColor(rgba, valid, Imgproc.COLOR_RGBA2GRAY)
-        val flat = flatFor(rgb)
-        val detail = detailWeights(rgb, valid)
-        a.add(flat, valid, r.weight, manifest.glareRejection, detail = detail)
-        listOf(rgb, rgba, valid, flat).forEach { it.release() }
-        detail?.release()
-    }
-
     private fun resetStack() {
-        acc = null
-        lastFrame?.release(); lastFrame = null
+        robust?.close(); robust = null
+        resultCache = null
         aligner?.close(); aligner = null
         refIllum?.release(); refIllum = null
-        File(dir, STACK).delete()
+        File(dir, STACK).delete() // (legacy checkpoints)
         File(dir, "$STACK.prev").delete()
     }
 
     /** Sensor-oriented capture -> upright working image (8UC3) and its focal length in px. */
-    private fun preprocess(raw: Bitmap, rotationDegrees: Int, lens: LensCalibration): Pair<Mat, Double> {
-        val scaled = BitmapIO.scaleToMax(raw, PROJECT_MAX)
+    private fun preprocess(raw: Bitmap, rotationDegrees: Int, lens: LensCalibration, maxSize: Int = PROJECT_MAX): Pair<Mat, Double> {
+        val scaled = BitmapIO.scaleToMax(raw, maxSize)
         var rgb = LinearColor.bitmapToRgb8(scaled)
         if (scaled !== raw) scaled.recycle()
         val focal = lens.focalPx(rgb.cols(), rgb.rows())
@@ -415,27 +443,29 @@ class Project private constructor(val dir: File, manifest: ProjectManifest) : Au
         val bmp = resultBitmap()
         BitmapIO.saveJpeg(bmp, File(dir, SOURCE), 97)
         BitmapIO.saveJpeg(BitmapIO.scaleToMax(bmp, 400), File(dir, PREVIEW), 85)
-        manifest = manifest.copy(version = manifest.version + 1)
+        manifest = manifest.copy(version = manifest.version + 1, sourceKey = if (manifest.frames.isEmpty()) null else resultKey())
         writeManifest()
     }
 
     private fun writeManifest() = writeManifest(dir, manifest)
 
     override fun close() {
-        lastFrame?.release(); lastFrame = null
+        robust?.close(); robust = null
+        resultCache = null
         aligner?.close(); aligner = null
         reference?.release(); reference = null
         refIllum?.release(); refIllum = null
         focus?.release(); focus = null
-        acc = null
     }
 
     companion object {
-        /** Working resolution (long edge). Stack accumulators cost ~34 bytes per pixel. */
+        /** Working resolution (long edge) of single photos, imports and glare shots. */
         const val PROJECT_MAX = 2200
-        const val CHECKPOINT_EVERY = 3
+        /** Long edge of a detail burst result. */
+        const val BURST_MAX = 3600
         private const val MANIFEST = "manifest.json"
         private const val REFERENCE = "reference.jpg"
+        private const val DETAIL_CAP = 60.0
         private const val STACK = "stack.bin"
         private const val FRAMES = "frames"
         const val SOURCE = "source.jpg"

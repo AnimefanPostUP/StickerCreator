@@ -68,7 +68,7 @@ data class LensCalibration(
     fun undistort(src: Mat, cache: UndistortCache): Mat {
         val maps = cache.mapsFor(this, src.cols(), src.rows())
         val out = Mat()
-        Imgproc.remap(src, out, maps.first, maps.second, Imgproc.INTER_LINEAR)
+        Imgproc.remap(src, out, maps.first, maps.second, Imgproc.INTER_CUBIC)
         return out
     }
 

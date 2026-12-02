@@ -40,6 +40,8 @@ data class EditSettings(
     val lineSmoothing: Float = 0.35f,  // CPU: pre-blur before threshold, 0..1
     val lineArtTransparentPaper: Boolean = false,
     val inkColorArgb: Int = 0xFF000000.toInt(),
+    /** Color / high contrast: the line-art ink layer multiplied onto the colors (0..1). */
+    val inkOverlay: Float = 0f,
 
     // --- Paper & cutout (CPU) ---
     val paperFlatten: Float = 1f,      // 0..1 strength of white-paper lighting correction

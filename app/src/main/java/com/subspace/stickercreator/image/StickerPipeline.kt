@@ -10,7 +10,7 @@ import org.opencv.imgproc.Imgproc
 import kotlin.math.min
 
 /** CPU-prepared inputs for [StickerShader]; all ARGB_8888 and the same size. */
-class PreparedLayers(val base: Bitmap, val mask: Bitmap, val border: Bitmap)
+class PreparedLayers(val base: Bitmap, val mask: Bitmap, val border: Bitmap, val ink: Bitmap)
 
 /**
  * CPU half of the editor: lighting correction, segmentation context, selection mask, border,
@@ -37,8 +37,9 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
     private var flat: Mat? = null
     private var flatRgb8: Mat? = null
 
-    private var baseKey: Any? = null
     private var base: Bitmap? = null
+    private var inkKey: Any? = null
+    private var ink: Bitmap? = null
 
     private var ctxKey: Any? = null
     private var ctx: Segmentation.Context? = null
@@ -64,21 +65,24 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
             flat = f
             flatRgb8 = LinearColor.linearToSrgb8(f)
             flatKey = s.paperFlatten
-            baseKey = null
+            base = LinearColor.rgb8ToBitmap(flatRgb8!!)
+            inkKey = null
         }
 
-        // 2. color base (line art gets a pre-blur so the soft threshold yields smooth curves)
-        val lineSigma = if (s.mode == RenderMode.LINE_ART) pp.lineSigma else 0.0
-        val bk = listOf(flatKey, lineSigma)
-        if (baseKey != bk) {
-            base = if (lineSigma > 0.3) {
+        // 2. ink source: a pre-blurred copy, so the soft threshold yields smooth curves
+        //    (line art, ink overlay); otherwise just the base itself
+        val needsInk = s.mode == RenderMode.LINE_ART || s.inkOverlay > 0f
+        val lineSigma = if (needsInk) pp.lineSigma else 0.0
+        val ik = listOf(flatKey, lineSigma)
+        if (inkKey != ik) {
+            ink = if (lineSigma > 0.3) {
                 val blurred = Mat()
                 Imgproc.GaussianBlur(flatRgb8!!, blurred, Size(0.0, 0.0), lineSigma)
                 LinearColor.rgb8ToBitmap(blurred).also { blurred.release() }
             } else {
-                LinearColor.rgb8ToBitmap(flatRgb8!!)
+                base
             }
-            baseKey = bk
+            inkKey = ik
         }
 
         // 3. segmentation analysis (only depends on the cutout parameters)
@@ -133,7 +137,7 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
             b.release()
             borderKey = brk
         }
-        return PreparedLayers(base!!, maskBmp!!, borderBmp!!)
+        return PreparedLayers(base!!, maskBmp!!, borderBmp!!, ink!!)
     }
 
     /** The current (anti-aliased) selection mask; valid until the next [prepare]. */

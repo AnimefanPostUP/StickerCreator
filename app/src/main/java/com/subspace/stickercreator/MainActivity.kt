@@ -15,6 +15,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.subspace.stickercreator.ui.burst.BurstScreen
 import com.subspace.stickercreator.ui.capture.CaptureScreen
 import com.subspace.stickercreator.ui.capture.CropScreen
 import com.subspace.stickercreator.ui.editor.EditorScreen
@@ -55,10 +56,14 @@ private fun AppNav() {
                 onOpenProject = openEditor,
                 onImported = openCrop,
                 onScan = { nav.navigate("scan/new?fromEditor=false") },
+                onBurst = { nav.navigate("burst") },
             )
         }
         composable("capture") {
             CaptureScreen(onCreated = openCrop, onBack = { nav.popBackStack() })
+        }
+        composable("burst") {
+            BurstScreen(onDone = openCrop, onBack = { nav.popBackStack() })
         }
         composable("crop/{id}", arguments = listOf(navArgument("id") { type = NavType.StringType })) { entry ->
             CropScreen(projectId = entry.arguments?.getString("id").orEmpty(), onDone = openEditor)

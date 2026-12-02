@@ -53,6 +53,8 @@ data class SelectionOp(
     val brush: BrushKind = BrushKind.PAINT,
     /** Brush radius as a fraction of the shorter image side. */
     val radius: Float = 0.02f,
+    /** Refine brush: run Outline cleanup, but only inside the stroke (mode is not used). */
+    val cleanup: Boolean = false,
     /** This step's own "is it paper?" tolerance (0..1); null = the Cutout tab's value. */
     val tolerance: Float? = null,
     /** This step's own outline gap closing (0..1); null = the Cutout tab's value. */

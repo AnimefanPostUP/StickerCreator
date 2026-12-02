@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesomeMotion
+import androidx.compose.material.icons.filled.BurstMode
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PhotoLibrary
@@ -71,6 +72,7 @@ fun HomeScreen(
     onOpenProject: (String) -> Unit,
     onImported: (String) -> Unit,
     onScan: () -> Unit,
+    onBurst: () -> Unit,
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -121,8 +123,17 @@ fun HomeScreen(
                 }
                 item {
                     ActionCard(
-                        Icons.Filled.AutoAwesomeMotion, "Scan (multiple shots)",
-                        "Reference shot first, then more shots with different light or angle. They're aligned and stacked to remove reflections and even out colors.",
+                        Icons.Filled.BurstMode, "Detail burst (high resolution)",
+                        "Hold still while a fast series of frames is taken; they are merged into one sharper, " +
+                            "higher-resolution, low-noise picture. Remove glare afterwards from the editor.",
+                        onBurst,
+                    )
+                }
+                item {
+                    ActionCard(
+                        Icons.Filled.AutoAwesomeMotion, "Remove glare (multiple lights)",
+                        "Reference shot first, then shots with the light or angle changed. Wherever the reference " +
+                            "shows a reflection, the clean shots replace it.",
                         onScan,
                     )
                 }

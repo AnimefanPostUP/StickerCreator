@@ -57,6 +57,7 @@ class MaskComposer : AutoCloseable {
         val h = ctx.h
         val short = min(w, h)
         if (op.tool == SelectTool.CLEANUP) return ctx.outlineCleanup(cur)
+        if (op.tool == SelectTool.BRUSH && op.brush == BrushKind.REFINE && op.cleanup) return localCleanup(ctx, cur, op)
         val pts = op.points.chunked(2).filter { it.size == 2 }.map { Point(it[0] * w.toDouble(), it[1] * h.toDouble()) }
         val region: Mat = when (op.tool) {
             SelectTool.AUTO ->
@@ -88,6 +89,18 @@ class MaskComposer : AutoCloseable {
             }
         }
         region.release()
+        return out
+    }
+
+    /** Outline cleanup applied only where the brush went; the rest of the selection is kept. */
+    private fun localCleanup(ctx: Segmentation.Context, cur: Mat, op: SelectionOp): Mat {
+        val short = min(ctx.w, ctx.h)
+        val pts = op.points.chunked(2).filter { it.size == 2 }.map { Point(it[0] * ctx.w.toDouble(), it[1] * ctx.h.toDouble()) }
+        val stroke = strokeMask(ctx.w, ctx.h, pts, max(1.0, op.radius * short.toDouble()))
+        val cleaned = ctx.outlineCleanup(cur)
+        val out = cur.clone()
+        cleaned.copyTo(out, stroke) // inside the stroke: cleaned result
+        cleaned.release(); stroke.release()
         return out
     }
 

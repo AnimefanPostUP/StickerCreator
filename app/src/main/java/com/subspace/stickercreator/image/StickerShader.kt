@@ -9,10 +9,11 @@ import com.subspace.stickercreator.data.RenderMode
 /**
  * AGSL shader doing all per-pixel color work on the GPU:
  * white balance, exposure, shadows/highlights, contrast, saturation, hue, the render mode
- * (color / high contrast / line art) and compositing over the sticker border.
+ * (color / high contrast / line art), the ink overlay and compositing over the sticker border.
  *
  * Inputs (all the same size, sampled 1:1):
  *  - image:     flattened color image (opaque)
+ *  - inkTex:    pre-smoothed copy of it for the ink threshold (line art / ink overlay)
  *  - maskTex:   cutout alpha in .r
  *  - borderTex: border alpha in .r (already includes the mask area)
  */
@@ -24,6 +25,7 @@ class StickerShader {
         shader.setFloatUniform("maskView", if (maskView) 1f else 0f)
         shader.setFloatUniform("stripeWidth", maxOf(4f, minOf(layers.base.width, layers.base.height) / 90f))
         shader.setInputShader("image", BitmapShader(layers.base, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
+        shader.setInputShader("inkTex", BitmapShader(layers.ink, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
         shader.setInputShader("maskTex", BitmapShader(layers.mask, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
         shader.setInputShader("borderTex", BitmapShader(layers.border, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
         shader.setIntUniform("mode", s.mode.ordinal)
@@ -37,6 +39,7 @@ class StickerShader {
         shader.setFloatUniform("saturation", s.saturation)
         shader.setFloatUniform("inkThreshold", s.inkThreshold)
         shader.setFloatUniform("inkSoftness", s.inkSoftness.coerceAtLeast(0.002f))
+        shader.setFloatUniform("inkOverlay", if (s.mode == RenderMode.LINE_ART) 0f else s.inkOverlay)
         shader.setFloatUniform("paperTransparent", if (s.mode == RenderMode.LINE_ART && s.lineArtTransparentPaper) 1f else 0f)
         shader.setColorUniform("inkColor", s.inkColorArgb)
         shader.setColorUniform("borderColor", s.borderColorArgb)
@@ -46,6 +49,7 @@ class StickerShader {
         // Mode ordinals must match RenderMode: 0 COLOR, 1 HIGH_CONTRAST, 2 LINE_ART.
         private const val AGSL = """
 uniform shader image;
+uniform shader inkTex;
 uniform shader maskTex;
 uniform shader borderTex;
 
@@ -60,6 +64,7 @@ uniform float hueShift;
 uniform float saturation;
 uniform float inkThreshold;
 uniform float inkSoftness;
+uniform float inkOverlay;
 uniform float paperTransparent;
 uniform float maskView;
 uniform float stripeWidth;
@@ -75,11 +80,8 @@ float3 hueRotate(float3 c, float a) {
     return c * ca + cross(k, c) * sin(a) + k * dot(k, c) * (1.0 - ca);
 }
 
-half4 main(float2 p) {
-    float3 c = float3(image.eval(p).rgb);
-    float m = float(maskTex.eval(p).r);
-    float b = float(borderTex.eval(p).r);
-
+/** All tone / color adjustments (applied identically to the image and the ink source). */
+float3 adjust(float3 c) {
     // White balance + exposure in (approximately) linear light.
     float3 lin = pow(max(c, float3(0.0)), float3(2.2));
     lin *= float3(1.0 + 0.30 * temperature, 1.0 - 0.15 * tint, 1.0 - 0.30 * temperature);
@@ -102,7 +104,19 @@ half4 main(float2 p) {
     float l2 = dot(c, LUMA);
     c = mix(float3(l2), c, 1.0 + saturation);
     c = hueRotate(c, hueShift);
-    c = clamp(c, 0.0, 1.0);
+    return clamp(c, 0.0, 1.0);
+}
+
+/** 0 = paper, 1 = ink: soft threshold of the (smoothed, adjusted) luminance. */
+float inkAmount(float2 p) {
+    float li = dot(adjust(float3(inkTex.eval(p).rgb)), LUMA);
+    return 1.0 - smoothstep(inkThreshold - inkSoftness, inkThreshold + inkSoftness, li);
+}
+
+half4 main(float2 p) {
+    float3 c = adjust(float3(image.eval(p).rgb));
+    float m = float(maskTex.eval(p).r);
+    float b = float(borderTex.eval(p).r);
 
     float alpha = m;
     float li = dot(c, LUMA);
@@ -117,9 +131,15 @@ half4 main(float2 p) {
         c = mix(c, float3(inkColor.rgb), ink);
     } else if (mode == 2) {
         // Line art: soft threshold of a pre-blurred image -> smooth anti-aliased curves.
-        float v = smoothstep(inkThreshold - inkSoftness, inkThreshold + inkSoftness, li);
-        c = mix(float3(inkColor.rgb), float3(1.0), v);
-        alpha *= mix(1.0, 1.0 - v, paperTransparent);
+        float ink = inkAmount(p);
+        c = mix(float3(1.0), float3(inkColor.rgb), ink);
+        alpha *= mix(1.0, ink, paperTransparent);
+    }
+    if (inkOverlay > 0.0) {
+        // Ink overlay: the smooth line-art layer multiplied onto the colors (crisp outlines,
+        // colors untouched where there is no ink).
+        float3 layer = mix(float3(1.0), float3(inkColor.rgb), inkAmount(p));
+        c *= mix(float3(1.0), layer, inkOverlay);
     }
 
     if (maskView > 0.5) {
