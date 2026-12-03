@@ -107,6 +107,7 @@ import com.subspace.stickercreator.data.AppSettings
 import com.subspace.stickercreator.data.BrushStroke
 import com.subspace.stickercreator.data.CompareMode
 import com.subspace.stickercreator.data.EdgeColor
+import com.subspace.stickercreator.data.EdgeRemove
 import com.subspace.stickercreator.data.EdgeStyle
 import com.subspace.stickercreator.data.RetouchTool
 import com.subspace.stickercreator.data.EditSettings
@@ -870,9 +871,10 @@ private fun EdgeFixSettings(
         )
     }
     Hint(
-        "Edge fix lays a color onto the pixels along the cut edge and / or softens them, e.g. Black turns the " +
+        "Paint edges lays a color onto the pixels along the cut edge and / or softens them, e.g. Black turns the " +
             "white paper fringe between the outline and the transparent edge black, so it does not clash with the " +
-            "border. Black only darkens light pixels, White only lightens dark ones. Paint with the brush above to " +
+            "border (Black only darkens light pixels, White only lightens dark ones). Remove edges makes them " +
+            "transparent instead (Light = the paper fringe); the border follows. Paint with the brush above to " +
             "make it stronger / weaker in places.",
     )
 }
@@ -886,6 +888,32 @@ private fun EdgeStyleControls(
     onCustom: () -> Unit,
     onEyedrop: () -> Unit,
 ) {
+    // paint the edge pixels, or remove them (transparent)
+    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().height(32.dp)) {
+        listOf(false to "Paint edges", true to "Remove edges").forEachIndexed { i, (rm, label) ->
+            SegmentedButton(
+                selected = st.remove == rm,
+                onClick = { onChange(st.copy(remove = rm), true) },
+                shape = SegmentedButtonDefaults.itemShape(i, 2),
+                icon = {},
+            ) { Text(label, fontSize = 11.sp, maxLines = 1) }
+        }
+    }
+    if (st.remove) {
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().height(32.dp)) {
+            EdgeRemove.entries.forEachIndexed { i, r ->
+                SegmentedButton(
+                    selected = st.removeWhat == r,
+                    onClick = { onChange(st.copy(removeWhat = r), true) },
+                    shape = SegmentedButtonDefaults.itemShape(i, EdgeRemove.entries.size),
+                    icon = {},
+                ) { Text(r.label, fontSize = 11.sp, maxLines = 1) }
+            }
+        }
+        CompactSlider("Width", st.width, 0f..1f, 0.3f, { onChange(st.copy(width = it), false) }, commit, icon = Icons.Filled.LineWeight, track = Tracks.Width, enabled = enabled)
+        CompactSlider("Amount", st.strength, 0f..1f, 1f, { onChange(st.copy(strength = it), false) }, commit, icon = Icons.Filled.Contrast, track = Tracks.Plain, enabled = enabled)
+        return
+    }
     SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().height(32.dp)) {
         EdgeColor.entries.forEachIndexed { i, c ->
             SegmentedButton(

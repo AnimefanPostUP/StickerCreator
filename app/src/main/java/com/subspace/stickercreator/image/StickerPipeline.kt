@@ -89,6 +89,10 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
     private val baseEdge = EdgeFix.Cache()
     private val inkEdge = EdgeFix.Cache()
     private val edgeComposer = InkBiasComposer()
+    /** Mask with the edge fix's removed pixels faded out (remove mode). */
+    private var trimKey: Any? = null
+    private var trimMask: Mat? = null
+    private var trimBmp: Bitmap? = null
 
     private var ctxKey: Any? = null
     private var ctx: Segmentation.Context? = null
@@ -267,18 +271,6 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
             removedBmp
         }
 
-        // 5. border (+ where a separate fill color goes: everything farther than the border
-        //    width from the outer edge, i.e. filled holes and enclosed gaps)
-        val twoTone = s.borderFillColorArgb != null && s.borderFillColorArgb != s.borderColorArgb
-        val brk = listOf(maskKey, pp.borderPx, pp.bridgePx, s.borderFillInside, twoTone)
-        if (borderKey != brk) {
-            val b = Segmentation.border(mask!!, pp.borderPx, pp.bridgePx, s.borderFillInside)
-            borderBmp = LinearColor.maskToBitmap(b)
-            innerBmp = if (twoTone) innerFill(b, pp.borderPx) else null
-            b.release()
-            borderKey = brk
-        }
-
         // 6. local ink sensitivity painting
         val bik = listOf(ctxKey, doc.inkOps)
         if (biasKey != bik) {
@@ -327,7 +319,11 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
             }
         }
 
-        // 9. edge fix: recolor / soften the pixels along the cut edge (outer and holes)
+        // 9. edge fix: recolor / soften the pixels along the cut edge (outer and holes), or (remove
+        //    mode) make them transparent
+        var maskOut: Mat = mask!!
+        var maskOutBmp: Bitmap = maskBmp!!
+        var maskOutKey: Any? = maskKey
         if (s.edgeFix) {
             val bias = edgeComposer.compose(globalCtx, ctxKey!!, doc.edgeOps)
             val ek = listOf(maskKey, s.edgeOuter, s.edgeInnerStyle, ctxKey, doc.edgeOps)
@@ -338,8 +334,32 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
                 val isrc = inkSrc
                 inkOut = inkEdge.get(listOf(inkSrcKey, ek)) { EdgeFix.apply(isrc, m, s, bias) }
             }
+            if (EdgeFix.removes(s)) {
+                val rk = listOf(baseSrcKey, ek)
+                if (trimKey != rk) {
+                    trimMask?.release()
+                    trimMask = EdgeFix.removeMask(bs, m, s, bias)
+                    trimBmp = LinearColor.maskToBitmap(trimMask!!)
+                    trimKey = rk
+                }
+                maskOut = trimMask!!
+                maskOutBmp = trimBmp!!
+                maskOutKey = rk
+            }
         }
-        return PreparedLayers(shownOut, maskBmp!!, borderBmp!!, inkOut, biasBmp, innerBmp, removed)
+
+        // 10. border (+ where a separate fill color goes: everything farther than the border
+        //     width from the outer edge, i.e. filled holes and enclosed gaps), around the final mask
+        val twoTone = s.borderFillColorArgb != null && s.borderFillColorArgb != s.borderColorArgb
+        val brk = listOf(maskOutKey, pp.borderPx, pp.bridgePx, s.borderFillInside, twoTone)
+        if (borderKey != brk) {
+            val b = Segmentation.border(maskOut, pp.borderPx, pp.bridgePx, s.borderFillInside)
+            borderBmp = LinearColor.maskToBitmap(b)
+            innerBmp = if (twoTone) innerFill(b, pp.borderPx) else null
+            b.release()
+            borderKey = brk
+        }
+        return PreparedLayers(shownOut, maskOutBmp, borderBmp!!, inkOut, biasBmp, innerBmp, removed)
     }
 
     /** The selection outline as closed polygons in normalized coordinates (x,y pairs). */
@@ -396,7 +416,7 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
         if (inkOwned) inkMat?.release()
         origRgb8?.release(); inkComposer.close()
         flat?.release(); flatRgb8?.release(); simple?.release(); mask?.release(); maskFlat.release()
-        cleanupRaw?.release(); crispMat?.release()
+        cleanupRaw?.release(); crispMat?.release(); trimMask?.release()
         baseRetouch.close(); inkRetouch.close(); edgeComposer.close()
         ctx?.close(); composer.close()
         opContexts.values.forEach { it.close() }

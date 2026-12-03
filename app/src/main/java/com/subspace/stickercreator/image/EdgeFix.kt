@@ -2,6 +2,7 @@ package com.subspace.stickercreator.image
 
 import android.graphics.Bitmap
 import com.subspace.stickercreator.data.EdgeColor
+import com.subspace.stickercreator.data.EdgeRemove
 import com.subspace.stickercreator.data.EdgeStyle
 import com.subspace.stickercreator.data.EditSettings
 import org.opencv.core.Core
@@ -30,11 +31,41 @@ object EdgeFix {
      * @return a new 8UC3 image
      */
     fun apply(img: Mat, mask: Mat, s: EditSettings, bias: Mat?): Mat {
-        val w = img.cols()
-        val h = img.rows()
-        val n = w * h
-        val short = min(w, h)
+        val short = min(img.cols(), img.rows())
+        val z = zones(mask)
+        // processed row by row (no image-sized Java arrays: export runs at full resolution)
+        val out = img.clone()
+        if (!s.edgeOuter.remove) side(out, z.outside, s.edgeOuter, short, z.visible, bias)
+        if (!s.edgeInnerStyle.remove && Core.countNonZero(z.holes) > 0) side(out, z.holes, s.edgeInnerStyle, short, z.visible, bias)
+        z.release()
+        return out
+    }
 
+    /** Whether the edge fix makes pixels transparent (outer or inner side in remove mode). */
+    fun removes(s: EditSettings) = s.edgeFix && (s.edgeOuter.remove || s.edgeInnerStyle.remove)
+
+    /**
+     * Remove mode: [mask] with the chosen pixels (light / dark / all, judged on [img]) along
+     * the edge faded out. @return a new 8UC1 mask
+     */
+    fun removeMask(img: Mat, mask: Mat, s: EditSettings, bias: Mat?): Mat {
+        val short = min(img.cols(), img.rows())
+        val z = zones(mask)
+        val out = mask.clone()
+        if (s.edgeOuter.remove) trim(out, img, z.outside, s.edgeOuter, short, bias)
+        if (s.edgeInnerStyle.remove && Core.countNonZero(z.holes) > 0) trim(out, img, z.holes, s.edgeInnerStyle, short, bias)
+        z.release()
+        return out
+    }
+
+    private class Zones(val outside: Mat, val holes: Mat, val visible: Mat) {
+        fun release() { outside.release(); holes.release(); visible.release() }
+    }
+
+    /** Transparent outside (connected to the image border), holes (enclosed), visible pixels. */
+    private fun zones(mask: Mat): Zones {
+        val w = mask.cols()
+        val h = mask.rows()
         val bin = Mat()
         Imgproc.threshold(mask, bin, 127.0, 255.0, Imgproc.THRESH_BINARY)
         val inv = Mat()
@@ -58,13 +89,64 @@ object EdgeFix {
         val vis = Mat()
         Imgproc.threshold(mask, vis, 0.0, 255.0, Imgproc.THRESH_BINARY)
         Imgproc.dilate(vis, vis, Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0)))
+        return Zones(outside, holes, vis)
+    }
 
-        // processed row by row (no image-sized Java arrays: export runs at full resolution)
-        val out = img.clone()
-        side(out, outside, s.edgeOuter, short, vis, bias)
-        if (Core.countNonZero(holes) > 0) side(out, holes, s.edgeInnerStyle, short, vis, bias)
-        outside.release(); holes.release(); vis.release()
-        return out
+    /** Distance to [zero] (the transparent area of one side) in 1/8 px, 8UC1 (saturates). */
+    private fun dist8(zero: Mat): Mat {
+        val notZero = Mat()
+        Core.bitwise_not(zero, notZero)
+        val dist = Mat()
+        Imgproc.distanceTransform(notZero, dist, Imgproc.DIST_L2, 3)
+        notZero.release()
+        val d8 = Mat()
+        dist.convertTo(d8, CvType.CV_8UC1, 8.0)
+        dist.release()
+        return d8
+    }
+
+    /** Remove mode for one side: fades the chosen pixels in the band along [zero] out of [mask]. */
+    private fun trim(mask: Mat, img: Mat, zero: Mat, style: EdgeStyle, short: Int, bias: Mat?) {
+        if (style.strength <= 0f) return
+        val w = mask.cols()
+        val h = mask.rows()
+        val widthPx = 0.5f + style.width * short * 0.006f
+        val d8 = dist8(zero)
+        val d = ByteArray(w)
+        val m = ByteArray(w)
+        val px = ByteArray(w * 3)
+        val local = if (bias != null) FloatArray(w) else null
+        val maxD = ((widthPx * 2 + 1) * 8).coerceAtMost(254f)
+        for (y in 0 until h) {
+            d8.get(y, 0, d)
+            mask.get(y, 0, m)
+            var any = false
+            for (x in 0 until w) if (m[x].toInt() != 0 && (d[x].toInt() and 0xFF) <= maxD) { any = true; break }
+            if (!any) continue
+            img.get(y, 0, px)
+            if (local != null) bias!!.get(y, 0, local)
+            for (i in 0 until w) {
+                val mv = m[i].toInt() and 0xFF
+                if (mv == 0) continue
+                val di = d[i].toInt() and 0xFF
+                if (di > maxD) continue
+                val f = if (local != null) (1f + local[i]).coerceIn(0f, 2f) else 1f
+                if (f <= 0f) continue
+                val wgt = ((widthPx * f + 0.5f - di / 8f).coerceIn(0f, 1f)) * min(1f, f)
+                if (wgt <= 0f) continue
+                val o = i * 3
+                val lum = (0.299f * (px[o].toInt() and 0xFF) + 0.587f * (px[o + 1].toInt() and 0xFF) + 0.114f * (px[o + 2].toInt() and 0xFF)) / 255f
+                val fac = when (style.removeWhat) {
+                    EdgeRemove.LIGHT -> smooth(0.45f, 0.8f, lum)
+                    EdgeRemove.DARK -> 1f - smooth(0.2f, 0.55f, lum)
+                    EdgeRemove.ALL -> 1f
+                }
+                val a = (wgt * style.strength * fac).coerceIn(0f, 1f)
+                m[i] = (mv * (1f - a)).toInt().coerceIn(0, 255).toByte()
+            }
+            mask.put(y, 0, m)
+        }
+        d8.release()
     }
 
     /** Applies [style] to the band along [zero] (the transparent area of this side). */
@@ -75,14 +157,7 @@ object EdgeFix {
         val h = img.rows()
         val widthPx = 0.5f + style.width * short * 0.006f
         // distance to the transparent area, 1/8 px steps (saturates far inside: not needed)
-        val notZero = Mat()
-        Core.bitwise_not(zero, notZero)
-        val dist = Mat()
-        Imgproc.distanceTransform(notZero, dist, Imgproc.DIST_L2, 3)
-        notZero.release()
-        val d8 = Mat()
-        dist.convertTo(d8, CvType.CV_8UC1, 8.0)
-        dist.release()
+        val d8 = dist8(zero)
 
         val blurredMat = if (style.soften > 0f) {
             Mat().also { Imgproc.GaussianBlur(img, it, Size(0.0, 0.0), max(0.7, widthPx * 0.7).toDouble()) }

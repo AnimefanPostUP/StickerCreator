@@ -17,6 +17,10 @@ enum class RenderMode(val label: String) {
 @Serializable
 enum class EdgeColor(val label: String) { NONE("None"), BLACK("Black"), WHITE("White"), CUSTOM("Color") }
 
+/** Edge fix in remove mode: which pixels along the edge become transparent. */
+@Serializable
+enum class EdgeRemove(val label: String) { LIGHT("Light"), DARK("Dark"), ALL("All") }
+
 /**
  * Edge fix for one kind of outline (outer silhouette, or the edges of holes inside).
  * [width] 0..1 band width, [strength] 0..1 how much of [color] is laid on, [soften] 0..1 blur
@@ -29,6 +33,10 @@ data class EdgeStyle(
     val soften: Float = 0f,
     val color: EdgeColor = EdgeColor.BLACK,
     val colorArgb: Int = 0xFF000000.toInt(),
+    /** Remove (make transparent) the edge pixels instead of painting them. */
+    val remove: Boolean = false,
+    /** Remove mode: which pixels go (light = paper fringe). */
+    val removeWhat: EdgeRemove = EdgeRemove.LIGHT,
 )
 
 /** How the ink color is combined with the colors below it (Color / High contrast). */
