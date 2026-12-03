@@ -43,11 +43,11 @@ class GpuRenderer : AutoCloseable {
     }
 
     @Synchronized
-    fun render(layers: PreparedLayers, settings: EditSettings, maskView: Boolean = false, inkView: Boolean = false): Bitmap {
+    fun render(layers: PreparedLayers, settings: EditSettings, view: ViewOptions = ViewOptions()): Bitmap {
         val w = layers.base.width
         val h = layers.base.height
         ensure(w, h)
-        sticker.bind(layers, settings, maskView, inkView)
+        sticker.bind(layers, settings, view)
         paint.shader = sticker.shader
 
         node.setPosition(0, 0, w, h)

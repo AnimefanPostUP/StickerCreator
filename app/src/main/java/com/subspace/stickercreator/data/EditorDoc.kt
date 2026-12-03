@@ -41,6 +41,10 @@ enum class BrushKind(val label: String) {
     CLEANUP("Cleanup"),
 }
 
+/** A brush stroke: normalized points (x0,y0,x1,y1...) and radius (fraction of the shorter side). */
+@Serializable
+data class BrushStroke(val points: List<Float>, val radius: Float)
+
 /**
  * One selection step. Points are normalized (0..1) image coordinates, flattened x0,y0,x1,y1...,
  * so the same list re-renders at preview and at export resolution.
@@ -61,7 +65,13 @@ data class SelectionOp(
     val tolerance: Float? = null,
     /** This step's own outline gap closing (0..1); null = the Cutout tab's value. */
     val gapClose: Float? = null,
+    /** Outline cleanup: areas painted here are kept even if the cleanup would remove them. */
+    val protect: List<BrushStroke> = emptyList(),
 ) {
+    /** Which tool's remembered sensitivity this step uses (see [toolKey]). */
+    val toolKey: String
+        get() = toolKey(tool, if (isCleanupBrush) BrushKind.CLEANUP else brush)
+
     /** Whether the step depends on ink detection (and so has sensitivity / gap settings). */
     val isAdjustable: Boolean
         get() = when (tool) {
@@ -75,6 +85,17 @@ data class SelectionOp(
         get() = tool == SelectTool.BRUSH && (brush == BrushKind.CLEANUP || (brush == BrushKind.REFINE && cleanup))
 
     fun effectiveTolerance(global: Float) = tolerance ?: global
+
+    companion object {
+        /** Key of a tool (and brush kind) for per-tool settings. */
+        fun toolKey(tool: SelectTool, brush: BrushKind) = when (tool) {
+            SelectTool.AUTO -> "tap"
+            SelectTool.LASSO -> "lasso"
+            SelectTool.POLYGON -> "polygon"
+            SelectTool.CLEANUP -> "cleanup"
+            SelectTool.BRUSH -> "brush:" + brush.name
+        }
+    }
 
     /** Cleanup bridges gaps more aggressively by default. */
     fun effectiveGapClose(global: Float) =

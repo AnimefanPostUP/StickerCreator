@@ -65,7 +65,7 @@ import com.subspace.stickercreator.ui.common.CameraPane
 import com.subspace.stickercreator.ui.common.CompactSlider
 import com.subspace.stickercreator.ui.common.CompactToggle
 import com.subspace.stickercreator.ui.common.CropPane
-import com.subspace.stickercreator.ui.common.PreviewBackground
+import com.subspace.stickercreator.data.PreviewBackground
 import com.subspace.stickercreator.ui.common.ZoomState
 import com.subspace.stickercreator.ui.common.drawPreviewBackground
 import com.subspace.stickercreator.ui.common.fitRect

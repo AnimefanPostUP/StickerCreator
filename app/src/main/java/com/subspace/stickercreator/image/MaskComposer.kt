@@ -1,6 +1,7 @@
 package com.subspace.stickercreator.image
 
 import com.subspace.stickercreator.data.BrushKind
+import com.subspace.stickercreator.data.BrushStroke
 import com.subspace.stickercreator.data.SelectMode
 import com.subspace.stickercreator.data.SelectTool
 import com.subspace.stickercreator.data.SelectionOp
@@ -53,7 +54,17 @@ class MaskComposer : AutoCloseable {
     }
 
     private fun apply(ctx: Segmentation.Context, cur: Mat, op: SelectionOp): Mat {
-        if (op.tool == SelectTool.CLEANUP) return ctx.outlineCleanup(cur)
+        if (op.tool == SelectTool.CLEANUP) {
+            val res = ctx.outlineCleanup(cur)
+            if (op.protect.isNotEmpty()) {
+                // painted-over parts the cleanup wanted to remove are kept
+                val keep = protectMask(ctx.w, ctx.h, op.protect)
+                Core.bitwise_and(keep, cur, keep)
+                Core.bitwise_or(res, keep, res)
+                keep.release()
+            }
+            return res
+        }
         if (op.isCleanupBrush) return brushCleanup(ctx, cur, op)
         val region = region(ctx, op)
         val out = Mat()
@@ -119,6 +130,19 @@ class MaskComposer : AutoCloseable {
                 }
                 SelectTool.CLEANUP -> Mat.zeros(h, w, CvType.CV_8UC1)
             }
+        }
+
+        /** Union of [strokes] (normalized) as a binary 8UC1 mask; caller releases. */
+        fun protectMask(w: Int, h: Int, strokes: List<BrushStroke>): Mat {
+            val m = Mat.zeros(h, w, CvType.CV_8UC1)
+            val short = min(w, h)
+            for (s in strokes) {
+                val pts = s.points.chunked(2).filter { it.size == 2 }.map { Point(it[0] * w.toDouble(), it[1] * h.toDouble()) }
+                val one = strokeMask(w, h, pts, max(1.0, s.radius * short.toDouble()))
+                Core.bitwise_or(m, one, m)
+                one.release()
+            }
+            return m
         }
 
         fun strokeMask(w: Int, h: Int, pts: List<Point>, r: Double): Mat {

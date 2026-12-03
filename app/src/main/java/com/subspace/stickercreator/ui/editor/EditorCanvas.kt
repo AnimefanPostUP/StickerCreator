@@ -1,0 +1,443 @@
+package com.subspace.stickercreator.ui.editor
+
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Compare
+import androidx.compose.material.icons.filled.Deselect
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.FitScreen
+import androidx.compose.material.icons.filled.VerticalSplit
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.FilledTonalIconToggleButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.subspace.stickercreator.data.CompareMode
+import com.subspace.stickercreator.data.PreviewBackground
+import com.subspace.stickercreator.data.SelectMode
+import com.subspace.stickercreator.data.SelectTool
+import com.subspace.stickercreator.data.SelectionOp
+import com.subspace.stickercreator.ui.common.AppIcons
+import com.subspace.stickercreator.ui.common.CompareHandle
+import com.subspace.stickercreator.ui.common.CompareState
+import com.subspace.stickercreator.ui.common.ZoomState
+import com.subspace.stickercreator.ui.common.drawCompare
+import com.subspace.stickercreator.ui.common.drawPreviewBackground
+import com.subspace.stickercreator.ui.common.fitRect
+import com.subspace.stickercreator.ui.common.fromNormalized
+import com.subspace.stickercreator.ui.common.stripePhase
+import com.subspace.stickercreator.ui.common.toNormalized
+import com.subspace.stickercreator.ui.common.zoomAndTools
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/** Preview with background, zoom/pan, compare views and the selection tools. */
+@Composable
+internal fun EditorCanvas(
+    ui: EditorViewModel.Ui,
+    zoom: ZoomState,
+    tools: ToolState,
+    toolActive: Boolean,
+    /** null = no background (plain canvas color). */
+    background: PreviewBackground?,
+    customBackground: Color,
+    compare: CompareMode,
+    strokeColor: Color? = null,
+    showTapMarker: Boolean = true,
+    showOutline: Boolean = false,
+    /** Dotted outline around the last adjustable brush step's area. */
+    showStepOutline: Boolean = false,
+    brushPreview: BrushPreview? = null,
+    /** Eyedropper: a tap reports the normalized position instead of using the tools. */
+    onPick: ((Offset) -> Unit)? = null,
+    onOp: (SelectionOp) -> Unit,
+) {
+    var size by remember { mutableStateOf(IntSize.Zero) }
+    val image = remember(ui.preview) { ui.preview?.asImageBitmap() }
+    val originalImage = remember(ui.original) { ui.original?.asImageBitmap() }
+    val compareState = remember { CompareState() }
+    val density = LocalDensity.current.density
+    val phase by stripePhase(background == PreviewBackground.STRIPES)
+    val antsPhase by antsPhase((showOutline && ui.outline.isNotEmpty()) || (showStepOutline && ui.stepOutline.isNotEmpty()))
+    val closeRadiusPx = 28f * density
+    val modeColor = strokeColor ?: when (tools.mode) {
+        SelectMode.NEW -> Color(0xFF2962FF)
+        SelectMode.ADD -> Color(0xFF00C853)
+        SelectMode.SUBTRACT -> Color(0xFFFF1744)
+    }
+    val outlinePath = remember(ui.outline, ui.imageW, ui.imageH) { outlinePath(ui.outline, ui.imageW, ui.imageH) }
+    val stepPath = remember(ui.stepOutline, ui.imageW, ui.imageH) { outlinePath(ui.stepOutline, ui.imageW, ui.imageH) }
+
+    // Side by side: two panels (left/right, or top/bottom when that shows the image larger);
+    // zoom and tools work in panel coordinates, a touch in either panel maps to the same spot.
+    val side = compare == CompareMode.SIDE_BY_SIDE && originalImage != null
+    val horizontal = side && ui.imageW > 0 && size.width > 0 &&
+        min(size.width / 2f / ui.imageW, size.height.toFloat() / ui.imageH) >=
+        min(size.width.toFloat() / ui.imageW, size.height / 2f / ui.imageH)
+    val area = when {
+        !side -> size
+        horizontal -> IntSize(size.width / 2, size.height)
+        else -> IntSize(size.width, size.height / 2)
+    }
+    val second = when {
+        !side -> Offset.Zero
+        horizontal -> Offset(area.width.toFloat(), 0f)
+        else -> Offset(0f, area.height.toFloat())
+    }
+    fun display(): Rect = zoom.display(fitRect(area, ui.imageW, ui.imageH))
+    val toPanel: (Offset) -> Offset = { p ->
+        when {
+            !side -> p
+            horizontal -> if (p.x >= area.width) p - second else p
+            else -> if (p.y >= area.height) p - second else p
+        }
+    }
+    val brushing = tools.tool == SelectTool.LASSO || tools.tool == SelectTool.BRUSH
+
+    Box(Modifier.fillMaxSize().clipToBounds()) {
+        Canvas(
+            Modifier.fillMaxSize().clipToBounds()
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .onSizeChanged { size = it }
+                .zoomAndTools(
+                    zoom = zoom,
+                    toolActive = (toolActive || onPick != null) && ui.imageW > 0,
+                    mapPosition = toPanel,
+                    onStart = { p ->
+                        if (onPick == null && brushing) {
+                            tools.stroke.clear()
+                            tools.stroke += display().toNormalized(p)
+                        }
+                    },
+                    onMove = { p ->
+                        if (onPick == null && brushing) {
+                            val d = display()
+                            val last = tools.stroke.lastOrNull()
+                            if (last == null || (d.fromNormalized(last) - p).getDistance() > 3f) tools.stroke += d.toNormalized(p)
+                        }
+                    },
+                    onEnd = { isTap, at ->
+                        val d = display()
+                        val n = d.toNormalized(at)
+                        if (onPick != null) {
+                            onPick(n)
+                            return@zoomAndTools
+                        }
+                        when (tools.tool) {
+                            SelectTool.AUTO -> if (isTap) onOp(tools.op(listOf(n)))
+                            SelectTool.LASSO -> if (!isTap && tools.stroke.size >= 3) onOp(tools.op(tools.stroke.toList()))
+                            SelectTool.BRUSH -> if (tools.stroke.isNotEmpty()) onOp(tools.op(tools.stroke.toList()))
+                            SelectTool.POLYGON -> {
+                                val first = tools.polygon.firstOrNull()
+                                if (first != null && tools.polygon.size >= 3 && (d.fromNormalized(first) - at).getDistance() < closeRadiusPx) {
+                                    onOp(tools.op(tools.polygon.toList()))
+                                    tools.polygon.clear()
+                                } else {
+                                    tools.polygon += n
+                                }
+                            }
+                            SelectTool.CLEANUP -> Unit
+                        }
+                        tools.stroke.clear()
+                    },
+                    onCancel = { tools.stroke.clear() },
+                ),
+        ) {
+            if (image == null || ui.imageW == 0) return@Canvas
+            val d = display()
+            val drawAfter: DrawScope.() -> Unit = {
+                if (background != null && !ui.maskView && ui.cleanup == null) drawPreviewBackground(d, background, phase, customBackground)
+                drawImageIn(image, d)
+            }
+            val overlays: DrawScope.() -> Unit = {
+                if (showOutline) drawOutline(outlinePath, d, ui.imageW, antsPhase, Color.Black)
+                if (showStepOutline) drawOutline(stepPath, d, ui.imageW, antsPhase, modeColor)
+                drawToolOverlay(d, tools, modeColor, ui.imageW, ui.imageH)
+                // "+" on the last tap, while its sensitivity can be adjusted
+                val last = ui.doc.ops.lastOrNull()
+                if (toolActive && showTapMarker && last?.tool == SelectTool.AUTO && last.points.size >= 2) {
+                    val c = d.fromNormalized(Offset(last.points[0], last.points[1]))
+                    val a = 11f * density
+                    for ((col, wdt) in listOf(Color.White to 5f * density, modeColor to 2.5f * density)) {
+                        drawLine(col, Offset(c.x - a, c.y), Offset(c.x + a, c.y), wdt, StrokeCap.Round)
+                        drawLine(col, Offset(c.x, c.y - a), Offset(c.x, c.y + a), wdt, StrokeCap.Round)
+                    }
+                }
+                brushPreview?.radius?.let { r ->
+                    val px = r * min(ui.imageW, ui.imageH) * (d.width / ui.imageW)
+                    val c = Offset(area.width / 2f, area.height / 2f)
+                    drawCircle(modeColor.copy(alpha = 0.25f), px, c)
+                    drawCircle(Color.Black.copy(alpha = 0.6f), px, c, style = Stroke(3f * density))
+                    drawCircle(Color.White, px, c, style = Stroke(1.5f * density))
+                }
+            }
+            val orig = originalImage
+            if (side && orig != null) {
+                clipRect(0f, 0f, area.width.toFloat(), area.height.toFloat()) {
+                    drawImageIn(orig, d)
+                    overlays()
+                }
+                translate(second.x, second.y) {
+                    clipRect(0f, 0f, area.width.toFloat(), area.height.toFloat()) {
+                        drawAfter()
+                        overlays()
+                    }
+                }
+                val a = if (horizontal) Offset(second.x, 0f) else Offset(0f, second.y)
+                val b = if (horizontal) Offset(second.x, size.height.toFloat()) else Offset(size.width.toFloat(), second.y)
+                drawLine(Color.Black.copy(alpha = 0.5f), a, b, 3f * density)
+                drawLine(Color.White, a, b, 1.5f * density)
+            } else {
+                if (compare == CompareMode.SPLIT && orig != null) drawCompare(compareState, d, orig, drawAfter) else drawAfter()
+                overlays()
+            }
+        }
+        if (compare == CompareMode.SPLIT && originalImage != null && ui.imageW > 0 && size.width > 0) {
+            CompareHandle(compareState, size.width, { display() })
+        }
+        if (side) {
+            val dens = LocalDensity.current
+            PanelLabel("Before", Modifier.align(Alignment.TopStart).padding(start = 8.dp, top = 44.dp))
+            PanelLabel(
+                "After",
+                Modifier.align(Alignment.TopStart)
+                    .offset { IntOffset(second.x.roundToInt() + with(dens) { 8.dp.roundToPx() }, second.y.roundToInt() + with(dens) { (if (horizontal) 44.dp else 8.dp).roundToPx() }) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun PanelLabel(text: String, modifier: Modifier) {
+    Text(
+        text, color = Color.White, fontSize = 11.sp,
+        modifier = modifier.background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(4.dp))
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+    )
+}
+
+private fun DrawScope.drawImageIn(img: ImageBitmap, d: Rect) = drawImage(
+    img,
+    dstOffset = IntOffset(d.left.toInt(), d.top.toInt()),
+    dstSize = IntSize(d.width.toInt(), d.height.toInt()),
+)
+
+@Composable
+private fun antsPhase(active: Boolean) =
+    if (!active) remember { mutableStateOf(0f) }
+    else rememberInfiniteTransition(label = "ants").animateFloat(
+        0f, 1f, infiniteRepeatable(tween(900, easing = LinearEasing), RepeatMode.Restart), label = "antsPhase",
+    )
+
+/** Selection outline polygons as one path in image pixels. */
+private fun outlinePath(polys: List<FloatArray>, w: Int, h: Int): Path = Path().apply {
+    for (p in polys) {
+        if (p.size < 6) continue
+        moveTo(p[0] * w, p[1] * h)
+        var i = 2
+        while (i + 1 < p.size) { lineTo(p[i] * w, p[i + 1] * h); i += 2 }
+        close()
+    }
+}
+
+/** Marching ants: white line with a moving black dash, constant width on screen. */
+private fun DrawScope.drawOutline(path: Path, d: Rect, imgW: Int, phase: Float, dashColor: Color) {
+    if (imgW <= 0 || path.isEmpty) return
+    val sc = d.width / imgW
+    val w = 1.6f * density / sc
+    val dash = 5f * density / sc
+    withTransform({
+        translate(d.left, d.top)
+        scale(sc, sc, pivot = Offset.Zero)
+    }) {
+        drawPath(path, Color.White, style = Stroke(w))
+        drawPath(path, dashColor, style = Stroke(w, pathEffect = PathEffect.dashPathEffect(floatArrayOf(dash, dash), -phase * 2 * dash)))
+    }
+}
+
+private fun DrawScope.drawToolOverlay(d: Rect, tools: ToolState, color: Color, imgW: Int, imgH: Int) {
+    if (tools.stroke.size >= 2 || (tools.tool == SelectTool.BRUSH && tools.stroke.isNotEmpty())) {
+        val path = Path().apply {
+            tools.stroke.forEachIndexed { i, n ->
+                val p = d.fromNormalized(n)
+                if (i == 0) moveTo(p.x, p.y) else lineTo(p.x, p.y)
+            }
+        }
+        if (tools.tool == SelectTool.BRUSH) {
+            val widthPx = 2f * tools.radius * min(imgW, imgH) * (d.width / imgW)
+            if (tools.stroke.size == 1) {
+                drawCircle(color.copy(alpha = 0.45f), widthPx / 2, d.fromNormalized(tools.stroke[0]))
+            } else {
+                drawPath(path, color.copy(alpha = 0.45f), style = Stroke(widthPx, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            }
+            // brush outline at the finger
+            val tip = d.fromNormalized(tools.stroke.last())
+            drawCircle(Color.Black.copy(alpha = 0.6f), widthPx / 2, tip, style = Stroke(2.5f * density))
+            drawCircle(Color.White, widthPx / 2, tip, style = Stroke(1.2f * density))
+        } else {
+            drawPath(path, Color.White, style = Stroke(4f))
+            drawPath(path, color, style = Stroke(2.5f))
+        }
+    }
+    if (tools.polygon.isNotEmpty()) {
+        val pts = tools.polygon.map { d.fromNormalized(it) }
+        val path = Path().apply {
+            pts.forEachIndexed { i, p -> if (i == 0) moveTo(p.x, p.y) else lineTo(p.x, p.y) }
+        }
+        drawPath(path, Color.White, style = Stroke(4f))
+        drawPath(path, color, style = Stroke(2.5f))
+        if (pts.size >= 3) {
+            drawLine(color, pts.last(), pts.first(), strokeWidth = 2f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f)))
+        }
+        pts.forEachIndexed { i, p ->
+            drawCircle(Color.White, if (i == 0) 9f else 6f, p)
+            drawCircle(color, if (i == 0) 7f else 4f, p)
+        }
+    }
+}
+
+/** Which page the view-settings sheet opens on. */
+internal enum class ViewSheetTab(val label: String) { OVERLAYS("Overlays"), COMPARE("Compare"), BACKGROUND("Background") }
+
+/**
+ * Top-right buttons: a tap switches the feature on / off, holding opens the view-settings sheet
+ * where its variant is chosen (which overlays, split or side by side, which background).
+ */
+@Composable
+internal fun CanvasButtons(
+    zoom: ZoomState,
+    overlaysOn: Boolean,
+    onOverlays: (Boolean) -> Unit,
+    compareOn: Boolean,
+    sideBySide: Boolean,
+    onCompare: (Boolean) -> Unit,
+    backgroundOn: Boolean,
+    onBackground: (Boolean) -> Unit,
+    onHold: (ViewSheetTab) -> Unit,
+    modifier: Modifier,
+) {
+    Row(modifier, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (zoom.isZoomed) {
+            FilledTonalIconButton(onClick = zoom::reset, modifier = Modifier.size(36.dp)) {
+                Icon(Icons.Filled.FitScreen, "Fit to screen", Modifier.size(20.dp))
+            }
+        }
+        HoldIconButton(
+            Icons.Filled.Deselect, "Overlays on / off (hold for options)", overlaysOn,
+            onClick = { onOverlays(!overlaysOn) }, onLongClick = { onHold(ViewSheetTab.OVERLAYS) },
+        )
+        HoldIconButton(
+            if (sideBySide) Icons.Filled.VerticalSplit else Icons.Filled.Compare,
+            "Compare before / after on / off (hold for options)", compareOn,
+            onClick = { onCompare(!compareOn) }, onLongClick = { onHold(ViewSheetTab.COMPARE) },
+        )
+        HoldIconButton(
+            AppIcons.Checker, "Background on / off (hold for options)", backgroundOn,
+            onClick = { onBackground(!backgroundOn) }, onLongClick = { onHold(ViewSheetTab.BACKGROUND) },
+        )
+    }
+}
+
+/** Round tonal icon button with a tap and a long-press action. */
+@Composable
+private fun HoldIconButton(icon: ImageVector, label: String, checked: Boolean, onClick: () -> Unit, onLongClick: () -> Unit) {
+    val haptic = LocalHapticFeedback.current
+    val bg = if (checked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondaryContainer
+    val fg = if (checked) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSecondaryContainer
+    Box(
+        Modifier.size(36.dp).clip(CircleShape).background(bg)
+            .combinedClickable(
+                onClickLabel = label,
+                onClick = onClick,
+                onLongClick = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); onLongClick() },
+            ),
+        contentAlignment = Alignment.Center,
+    ) { Icon(icon, label, Modifier.size(20.dp), tint = fg) }
+}
+
+/** 3 × 3 grid of preview backgrounds, and the custom color below it. */
+@Composable
+internal fun BackgroundGrid(
+    selected: PreviewBackground,
+    custom: Color,
+    onSelect: (PreviewBackground) -> Unit,
+    onEditCustom: () -> Unit,
+) {
+    Column(Modifier.padding(horizontal = 10.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text("Background", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        PreviewBackground.entries.chunked(3).forEach { row ->
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                row.forEach { b ->
+                    val sel = b == selected
+                    Canvas(
+                        Modifier.size(48.dp).clip(RoundedCornerShape(8.dp))
+                            .border(if (sel) 3.dp else 1.dp, if (sel) MaterialTheme.colorScheme.primary else Color.Gray, RoundedCornerShape(8.dp))
+                            .clickable { onSelect(b) },
+                    ) {
+                        drawPreviewBackground(Rect(Offset.Zero, size), b, 0f, custom)
+                    }
+                }
+            }
+        }
+        TextButton(onClick = onEditCustom, modifier = Modifier.width(156.dp)) {
+            Box(Modifier.size(18.dp).background(custom, RoundedCornerShape(4.dp)).border(1.dp, Color.Gray, RoundedCornerShape(4.dp)))
+            Icon(Icons.Filled.Edit, null, Modifier.padding(start = 6.dp).size(16.dp))
+            Text(" Custom color", fontSize = 12.sp)
+        }
+    }
+}

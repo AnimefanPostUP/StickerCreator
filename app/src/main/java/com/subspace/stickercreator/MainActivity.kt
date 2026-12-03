@@ -8,6 +8,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import com.subspace.stickercreator.data.AppPrefs
+import com.subspace.stickercreator.ui.common.LocalDoubleTapReset
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.navigation.NavType
@@ -31,8 +36,11 @@ class MainActivity : ComponentActivity() {
         val openCvReady = OpenCVLoader.initLocal()
         setContent {
             StickerTheme {
-                if (openCvReady) AppNav() else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("OpenCV failed to load on this device.")
+                val prefs by AppPrefs.get(this).settings.collectAsState()
+                CompositionLocalProvider(LocalDoubleTapReset provides prefs.doubleTapReset) {
+                    if (openCvReady) AppNav() else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text("OpenCV failed to load on this device.")
+                    }
                 }
             }
         }

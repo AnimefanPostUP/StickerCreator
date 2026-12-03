@@ -28,6 +28,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.IntSize
+import com.subspace.stickercreator.data.PreviewBackground
 import kotlin.math.max
 import kotlin.math.min
 
@@ -91,7 +92,10 @@ fun Modifier.zoomAndTools(
     onMove: (Offset) -> Unit = {},
     onEnd: (isTap: Boolean, at: Offset) -> Unit = { _, _ -> },
     onCancel: () -> Unit = {},
+    /** Maps touch positions into the coordinates the zoom and tools work in (side-by-side view). */
+    mapPosition: (Offset) -> Offset = { it },
 ): Modifier {
+    val map by rememberUpdatedState(mapPosition)
     val start by rememberUpdatedState(onStart)
     val move by rememberUpdatedState(onMove)
     val end by rememberUpdatedState(onEnd)
@@ -103,8 +107,9 @@ fun Modifier.zoomAndTools(
             val useTool = tool
             var multi = false
             var maxMove = 0f
-            var last = down.position
-            if (useTool) start(down.position)
+            val downPos = map(down.position)
+            var last = downPos
+            if (useTool) start(downPos)
             while (true) {
                 val ev = awaitPointerEvent()
                 val pressed = ev.changes.filter { it.pressed }
@@ -114,29 +119,21 @@ fun Modifier.zoomAndTools(
                         multi = true
                         if (useTool) cancel()
                     }
-                    zoom.transform(ev.calculateCentroid(useCurrent = true), ev.calculatePan(), ev.calculateZoom())
+                    zoom.transform(map(ev.calculateCentroid(useCurrent = true)), ev.calculatePan(), ev.calculateZoom())
                     ev.changes.forEach { it.consume() }
                 } else if (!multi) {
                     val ch = pressed[0]
+                    val pos = downPos + (ch.position - down.position)
                     maxMove = max(maxMove, (ch.position - down.position).getDistance())
-                    if (useTool) move(ch.position)
-                    else zoom.transform(ch.position, ch.position - ch.previousPosition, 1f)
-                    last = ch.position
+                    if (useTool) move(pos)
+                    else zoom.transform(pos, ch.position - ch.previousPosition, 1f)
+                    last = pos
                     ch.consume()
                 }
             }
             if (useTool && !multi) end(maxMove < 14f, last)
         }
     }
-}
-
-enum class PreviewBackground(val label: String) {
-    CHECKER_LIGHT("Light checker"),
-    CHECKER_DARK("Dark checker"),
-    STRIPES("Moving stripes"),
-    GREEN("Green"),
-    RED("Red"),
-    BLUE("Blue"),
 }
 
 /** Phase 0..1 for the moving-stripes background (only animates while that background is shown). */
@@ -147,9 +144,12 @@ fun stripePhase(active: Boolean): State<Float> {
     return t.animateFloat(0f, 1f, infiniteRepeatable(tween(1600, easing = LinearEasing), RepeatMode.Restart), label = "phase")
 }
 
-fun DrawScope.drawPreviewBackground(r: Rect, bg: PreviewBackground, phase: Float) {
+fun DrawScope.drawPreviewBackground(r: Rect, bg: PreviewBackground, phase: Float, custom: Color = Color.Gray) {
     clipRect(r.left, r.top, r.right, r.bottom) {
         when (bg) {
+            PreviewBackground.WHITE -> drawRect(Color.White, r.topLeft, r.size)
+            PreviewBackground.BLACK -> drawRect(Color.Black, r.topLeft, r.size)
+            PreviewBackground.CUSTOM -> drawRect(custom, r.topLeft, r.size)
             PreviewBackground.CHECKER_LIGHT -> checker(r, Color(0xFFF2F2F2), Color(0xFFD4D4D4))
             PreviewBackground.CHECKER_DARK -> checker(r, Color(0xFF2E2E2E), Color(0xFF3F3F3F))
             PreviewBackground.GREEN -> drawRect(Color(0xFF00FF00), r.topLeft, r.size)

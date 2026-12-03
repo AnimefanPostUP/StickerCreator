@@ -19,7 +19,16 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -294,10 +303,15 @@ object Tracks {
     }
 }
 
+/** Sliders reset with a double tap on the track instead of a reset button (app setting). */
+val LocalDoubleTapReset = compositionLocalOf { false }
+
 /**
  * One parameter row: icon · label · fill slider · value · tiny reset button.
  * [onChange] fires continuously while dragging; [onCommit] once when the gesture ends
  * (used for the undo history).
+ * With [onToggle], tapping icon + label switches the effect on/off ([enabled]); while off the
+ * slider is grayed out, and dragging it switches the effect back on.
  */
 @Composable
 fun CompactSlider(
@@ -310,26 +324,77 @@ fun CompactSlider(
     format: String = "%.2f",
     icon: ImageVector? = null,
     track: SliderTrack = Tracks.Plain,
+    enabled: Boolean = true,
+    onToggle: ((Boolean) -> Unit)? = null,
 ) {
+    val doubleTap = LocalDoubleTapReset.current
+    val dim = if (enabled) 1f else 0.38f
+    val reset = { onChange(default); onCommit() }
     Row(Modifier.fillMaxWidth().height(38.dp), verticalAlignment = Alignment.CenterVertically) {
-        Row(Modifier.width(112.dp), verticalAlignment = Alignment.CenterVertically) {
+        val labelMod = if (onToggle != null) {
+            Modifier.clip(RoundedCornerShape(8.dp)).clickable { onToggle(!enabled) }
+        } else Modifier
+        Row(
+            Modifier.width(112.dp).height(34.dp).then(labelMod).padding(start = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             if (icon != null) {
-                Icon(icon, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                val tint = when {
+                    onToggle == null -> MaterialTheme.colorScheme.onSurfaceVariant
+                    enabled -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                }
+                Icon(icon, null, Modifier.size(16.dp), tint = tint)
                 Spacer(Modifier.width(6.dp))
             }
-            Text(label, fontSize = 12.sp, maxLines = 1)
+            Text(
+                label, fontSize = 12.sp, maxLines = 1,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else 0.45f),
+                textDecoration = if (enabled) null else TextDecoration.LineThrough,
+            )
         }
-        FillSlider(value, range, onChange, onCommit, track, Modifier.weight(1f).height(38.dp))
+        FillSlider(
+            value, range,
+            { v -> if (!enabled) onToggle?.invoke(true); onChange(v) },
+            onCommit, track, Modifier.weight(1f).height(38.dp).alpha(dim),
+            onDoubleTap = if (doubleTap) reset else null,
+        )
         val changed = value != default
         Text(
-            format.format(value), Modifier.width(44.dp), fontSize = 11.sp, textAlign = TextAlign.End,
+            format.format(value), Modifier.width(if (doubleTap) 52.dp else 44.dp).alpha(dim), fontSize = 11.sp, textAlign = TextAlign.End,
             color = if (changed) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        IconButton(
-            onClick = { onChange(default); onCommit() },
-            enabled = changed,
-            modifier = Modifier.size(26.dp).alpha(if (changed) 1f else 0.3f),
-        ) { Icon(Icons.Filled.RestartAlt, "Reset $label", Modifier.size(16.dp)) }
+        if (!doubleTap) {
+            IconButton(
+                onClick = reset,
+                enabled = changed,
+                modifier = Modifier.size(26.dp).alpha(if (changed) 1f else 0.3f),
+            ) { Icon(Icons.Filled.RestartAlt, "Reset $label", Modifier.size(16.dp)) }
+        } else {
+            Spacer(Modifier.width(4.dp))
+        }
+    }
+}
+
+/** Header of a group of effects with a switch that turns the whole group on or off. */
+@Composable
+fun CategoryHeader(label: String, icon: ImageVector, on: Boolean, onToggle: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().height(34.dp).clip(RoundedCornerShape(8.dp)).clickable { onToggle(!on) }
+            .padding(start = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            icon, null, Modifier.size(18.dp),
+            tint = if (on) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            if (on) "$label effects on" else "$label effects off",
+            Modifier.weight(1f), fontSize = 12.sp, fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (on) 1f else 0.55f),
+        )
+        Switch(on, onToggle, Modifier.scale(0.7f))
     }
 }
 
@@ -342,7 +407,9 @@ fun FillSlider(
     onCommit: () -> Unit,
     track: SliderTrack,
     modifier: Modifier = Modifier,
+    onDoubleTap: (() -> Unit)? = null,
 ) {
+    val doubleTap by rememberUpdatedState(onDoubleTap)
     var widthPx by remember { mutableIntStateOf(1) }
     val change by rememberUpdatedState(onChange)
     val commit by rememberUpdatedState(onCommit)
@@ -357,8 +424,15 @@ fun FillSlider(
     Box(
         modifier
             .onSizeChanged { widthPx = it.width.coerceAtLeast(1) }
-            .pointerInput(range) {
-                detectTapGestures { change(valueAt(it.x)); commit() }
+            .pointerInput(range, onDoubleTap != null) {
+                if (onDoubleTap != null) {
+                    detectTapGestures(
+                        onDoubleTap = { doubleTap?.invoke() },
+                        onTap = { change(valueAt(it.x)); commit() },
+                    )
+                } else {
+                    detectTapGestures { change(valueAt(it.x)); commit() }
+                }
             }
             .pointerInput(range) {
                 detectHorizontalDragGestures(
@@ -405,13 +479,28 @@ fun FillSlider(
 
 @Composable
 fun CompactToggle(label: String, value: Boolean, icon: ImageVector? = null, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().height(36.dp), verticalAlignment = Alignment.CenterVertically) {
+    // the whole row is a button (tap anywhere), the switch on the right shows the state
+    val shape = RoundedCornerShape(10.dp)
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 2.dp).height(38.dp).clip(shape)
+            .background(
+                if (value) MaterialTheme.colorScheme.secondaryContainer
+                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+            )
+            .toggleable(value = value, role = Role.Switch, onValueChange = onChange)
+            .padding(start = 10.dp, end = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         if (icon != null) {
             Icon(icon, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.width(6.dp))
         }
-        Text(label, Modifier.weight(1f), fontSize = 12.sp)
-        Switch(value, onChange, Modifier.scale(0.7f))
+        Text(
+            label, Modifier.weight(1f), fontSize = 12.sp, lineHeight = 13.sp, maxLines = 2,
+            color = if (value) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
+        )
+        // state only: the row handles the tap
+        Switch(value, null, Modifier.scale(0.7f))
     }
 }
 

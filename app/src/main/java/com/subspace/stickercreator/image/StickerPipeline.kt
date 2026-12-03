@@ -3,8 +3,14 @@ package com.subspace.stickercreator.image
 import android.graphics.Bitmap
 import com.subspace.stickercreator.data.EditorDoc
 import com.subspace.stickercreator.data.RenderMode
+import com.subspace.stickercreator.data.SelectTool
 import com.subspace.stickercreator.data.SelectionOp
+import org.opencv.core.Point
+import org.opencv.core.Core
+import org.opencv.core.CvType
 import org.opencv.core.Mat
+import org.opencv.core.MatOfPoint
+import org.opencv.core.MatOfPoint2f
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 import kotlin.math.min
@@ -13,8 +19,18 @@ import kotlin.math.roundToInt
 /**
  * CPU-prepared inputs for [StickerShader]; all ARGB_8888 and the same size.
  * [inkBias]: local ink threshold shift (0.5 = none), null when nothing was painted.
+ * [borderInner]: where the border is "filled inside" (away from its outer edge), null = one color.
+ * [removed]: outline cleanup review, what the pending cleanup would remove; null otherwise.
  */
-class PreparedLayers(val base: Bitmap, val mask: Bitmap, val border: Bitmap, val ink: Bitmap, val inkBias: Bitmap?)
+class PreparedLayers(
+    val base: Bitmap,
+    val mask: Bitmap,
+    val border: Bitmap,
+    val ink: Bitmap,
+    val inkBias: Bitmap?,
+    val borderInner: Bitmap? = null,
+    val removed: Bitmap? = null,
+)
 
 /**
  * CPU half of the editor: lighting correction, segmentation context, selection mask, border,
@@ -78,8 +94,25 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
 
     private var borderKey: Any? = null
     private var borderBmp: Bitmap? = null
+    private var innerBmp: Bitmap? = null
 
-    fun prepare(doc: EditorDoc): PreparedLayers {
+    /** Selection outline (marching ants): closed polygons, normalized x,y pairs. */
+    private var outline: List<FloatArray> = emptyList()
+
+    /** Outline of the last step's brush area, when that step is an adjustable brush. */
+    private var stepKey: Any? = null
+    private var stepOutline: List<FloatArray> = emptyList()
+
+    private var cleanupKey: Any? = null
+    private var cleanupRaw: Mat? = null
+    private var removedKey: Any? = null
+    private var removedBmp: Bitmap? = null
+
+    /**
+     * @param cleanup an outline cleanup step under review: [PreparedLayers.removed] then shows
+     *   what it would remove from the current selection (it is not applied).
+     */
+    fun prepare(doc: EditorDoc, cleanup: SelectionOp? = null): PreparedLayers {
         val s = doc.settings
         val pp = s.toPixels(shortSide)
 
@@ -182,15 +215,58 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
             mask?.release()
             mask = Segmentation.antiAlias(bin)
             maskBmp = LinearColor.maskToBitmap(mask!!)
+            outline = contours(bin)
             maskKey = mk
             borderKey = null
         }
 
-        // 5. border
-        val brk = listOf(maskKey, pp.borderPx, pp.bridgePx, s.borderFillInside)
+        // 4a. the area the last adjustable brush step covered (its sensitivity can still change)
+        val lastBrush = doc.ops.lastOrNull()?.takeIf { it.tool == SelectTool.BRUSH && it.isAdjustable }
+        val stk = lastBrush?.let { listOf(it.points, it.radius) }
+        if (stepKey != stk) {
+            stepOutline = lastBrush?.let { op ->
+                val pts = op.points.chunked(2).filter { it.size == 2 }.map { Point(it[0] * w.toDouble(), it[1] * h.toDouble()) }
+                val m = MaskComposer.strokeMask(w, h, pts, maxOf(1.0, op.radius * shortSide.toDouble()))
+                contours(m).also { m.release() }
+            } ?: emptyList()
+            stepKey = stk
+        }
+
+        // 4b. outline cleanup review: what the pending cleanup removes (protected strokes excepted)
+        val removed = if (cleanup == null) null else {
+            val raw = cleanup.copy(protect = emptyList())
+            val rk = listOf(mk, raw)
+            if (cleanupKey != rk) {
+                val before = composer.compose(globalCtx, ctxKey!!, s.cutout, doc.ops, ctxFor)
+                val after = composer.compose(globalCtx, ctxKey!!, s.cutout, doc.ops + raw, ctxFor)
+                cleanupRaw?.release()
+                cleanupRaw = Mat().also { Core.subtract(before, after, it) }
+                cleanupKey = rk
+                removedKey = null
+            }
+            val pk = listOf(rk, cleanup.protect)
+            if (removedKey != pk) {
+                val r = cleanupRaw!!.clone()
+                if (cleanup.protect.isNotEmpty()) {
+                    val keep = MaskComposer.protectMask(w, h, cleanup.protect)
+                    Core.subtract(r, keep, r)
+                    keep.release()
+                }
+                removedBmp = LinearColor.maskToBitmap(r)
+                r.release()
+                removedKey = pk
+            }
+            removedBmp
+        }
+
+        // 5. border (+ where a separate fill color goes: everything farther than the border
+        //    width from the outer edge, i.e. filled holes and enclosed gaps)
+        val twoTone = s.borderFillColorArgb != null && s.borderFillColorArgb != s.borderColorArgb
+        val brk = listOf(maskKey, pp.borderPx, pp.bridgePx, s.borderFillInside, twoTone)
         if (borderKey != brk) {
             val b = Segmentation.border(mask!!, pp.borderPx, pp.bridgePx, s.borderFillInside)
             borderBmp = LinearColor.maskToBitmap(b)
+            innerBmp = if (twoTone) innerFill(b, pp.borderPx) else null
             b.release()
             borderKey = brk
         }
@@ -221,7 +297,50 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
         } else {
             base!!
         }
-        return PreparedLayers(shown, maskBmp!!, borderBmp!!, ink!!, biasBmp)
+        return PreparedLayers(shown, maskBmp!!, borderBmp!!, ink!!, biasBmp, innerBmp, removed)
+    }
+
+    /** The selection outline as closed polygons in normalized coordinates (x,y pairs). */
+    fun currentOutline(): List<FloatArray> = outline
+
+    /** Outline of the last adjustable brush step's area (empty if the last step is something else). */
+    fun currentStepOutline(): List<FloatArray> = stepOutline
+
+    private fun contours(bin: Mat): List<FloatArray> {
+        val list = ArrayList<MatOfPoint>()
+        val hier = Mat()
+        Imgproc.findContours(bin, list, hier, Imgproc.RETR_LIST, Imgproc.CHAIN_APPROX_SIMPLE)
+        hier.release()
+        val out = ArrayList<FloatArray>()
+        val minArea = shortSide * shortSide * 2e-5
+        for (c in list) {
+            if (Imgproc.contourArea(c) < minArea) { c.release(); continue }
+            val c2 = MatOfPoint2f(*c.toArray())
+            val approx = MatOfPoint2f()
+            Imgproc.approxPolyDP(c2, approx, 0.8, true)
+            val pts = approx.toArray()
+            out += FloatArray(pts.size * 2) { i -> if (i % 2 == 0) (pts[i / 2].x / w).toFloat() else (pts[i / 2].y / h).toFloat() }
+            c.release(); c2.release(); approx.release()
+        }
+        return out
+    }
+
+    /** Inside part of [border] (8UC1): farther than [borderPx] from the transparent outside. */
+    private fun innerFill(border: Mat, borderPx: Float): Bitmap {
+        val bin = Mat()
+        Imgproc.threshold(border, bin, 127.0, 255.0, Imgproc.THRESH_BINARY)
+        val dist = Mat()
+        Imgproc.distanceTransform(bin, dist, Imgproc.DIST_L2, 5)
+        bin.release()
+        val inner = Mat()
+        Imgproc.threshold(dist, inner, maxOf(1f, borderPx).toDouble() + 0.5, 255.0, Imgproc.THRESH_BINARY)
+        dist.release()
+        val inner8 = Mat()
+        inner.convertTo(inner8, CvType.CV_8UC1)
+        inner.release()
+        val aa = Segmentation.antiAlias(inner8)
+        inner8.release()
+        return LinearColor.maskToBitmap(aa).also { aa.release() }
     }
 
     private fun original(): Mat = origRgb8 ?: LinearColor.linearToSrgb8(maskFlat).also { origRgb8 = it }
@@ -235,6 +354,7 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
         if (inkOwned) inkMat?.release()
         origRgb8?.release(); inkComposer.close()
         flat?.release(); flatRgb8?.release(); simple?.release(); mask?.release(); maskFlat.release()
+        cleanupRaw?.release()
         ctx?.close(); composer.close()
         opContexts.values.forEach { it.close() }
         opContexts.clear()

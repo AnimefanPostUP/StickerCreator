@@ -17,12 +17,35 @@ import com.subspace.stickercreator.data.RenderMode
  *  - maskTex:   cutout alpha in .r
  *  - borderTex: border alpha in .r (already includes the mask area)
  */
+/**
+ * Preview-only display options (export always uses the defaults).
+ * [removedPattern]: 0 solid, 1 stripes, 2 checker, 3 dots (= [com.subspace.stickercreator.data.RemovedPattern]).
+ */
+data class ViewOptions(
+    val maskView: Boolean = false,
+    val inkView: Boolean = false,
+    val removedArgb: Int = 0xFFC62828.toInt(),
+    val removedOpacity: Float = 0.6f,
+    val removedPattern: Int = 1,
+)
+
 class StickerShader {
 
     val shader = RuntimeShader(AGSL)
 
-    fun bind(layers: PreparedLayers, s: EditSettings, maskView: Boolean = false, inkView: Boolean = false) {
+    fun bind(layers: PreparedLayers, s: EditSettings, view: ViewOptions = ViewOptions()) {
+        val maskView = view.maskView
+        val inkView = view.inkView
         shader.setFloatUniform("maskView", if (maskView) 1f else 0f)
+        shader.setColorUniform("removedColor", view.removedArgb)
+        shader.setFloatUniform("removedOpacity", view.removedOpacity)
+        shader.setIntUniform("removedPattern", view.removedPattern)
+        shader.setInputShader("removedTex", BitmapShader(layers.removed ?: layers.mask, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
+        shader.setFloatUniform("cleanupView", if (layers.removed != null) 1f else 0f)
+        shader.setInputShader("innerTex", BitmapShader(layers.borderInner ?: layers.mask, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
+        shader.setFloatUniform("hasInner", if (layers.borderInner != null) 1f else 0f)
+        shader.setColorUniform("borderFill", s.borderFillColorArgb ?: s.borderColorArgb)
+        shader.setIntUniform("inkBlend", s.inkBlend.ordinal)
         // local ink sensitivity map (any same-size bitmap when there is none; it is not read then)
         shader.setInputShader("biasTex", BitmapShader(layers.inkBias ?: layers.mask, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
         shader.setFloatUniform("hasBias", if (layers.inkBias != null) 1f else 0f)
@@ -83,6 +106,15 @@ uniform float maskView;
 uniform float stripeWidth;
 layout(color) uniform half4 inkColor;
 layout(color) uniform half4 borderColor;
+layout(color) uniform half4 borderFill;
+uniform shader innerTex;
+uniform float hasInner;
+uniform shader removedTex;
+uniform float cleanupView;
+layout(color) uniform half4 removedColor;
+uniform float removedOpacity;
+uniform int removedPattern;
+uniform int inkBlend;
 
 const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
@@ -153,6 +185,41 @@ float inkAmount(float2 p) {
     return 1.0 - smoothstep(t - w, t + w, li);
 }
 
+/** The ink color [s] laid onto [b] with the chosen blend mode (ordinals = InkBlend). */
+float3 blendInk(float3 b, float3 s) {
+    if (inkBlend == 1) return b * s;
+    if (inkBlend == 2) return 1.0 - (1.0 - b) * (1.0 - s);
+    if (inkBlend == 3) return mix(2.0 * b * s, 1.0 - 2.0 * (1.0 - b) * (1.0 - s), step(float3(0.5), b));
+    if (inkBlend == 4) return min(b, s);
+    if (inkBlend == 5) return max(b, s);
+    if (inkBlend == 6) return min(b + s, float3(1.0));
+    if (inkBlend == 7) return max(b - s, float3(0.0));
+    if (inkBlend == 8) return abs(b - s);
+    if (inkBlend == 9) return (1.0 - 2.0 * s) * b * b + 2.0 * s * b;
+    if (inkBlend == 10) return mix(2.0 * b * s, 1.0 - 2.0 * (1.0 - b) * (1.0 - s), step(float3(0.5), s));
+    if (inkBlend == 11) return min(b / max(1.0 - s, float3(1e-3)), float3(1.0));
+    if (inkBlend == 12) return 1.0 - min((1.0 - b) / max(s, float3(1e-3)), float3(1.0));
+    return s;
+}
+
+/** Color of the removed-area overlay at [p]: the chosen color in the chosen pattern. */
+float3 removedTint(float2 p) {
+    float3 base = float3(removedColor.rgb);
+    float3 alt = mix(base, float3(1.0), 0.55);
+    float sw = stripeWidth;
+    if (removedPattern == 1) return mix(alt, base, step(0.5, fract((p.x + p.y) / (2.0 * sw))));
+    if (removedPattern == 2) {
+        float cx = step(0.5, fract(p.x / (2.0 * sw)));
+        float cy = step(0.5, fract(p.y / (2.0 * sw)));
+        return mix(alt, base, abs(cx - cy));
+    }
+    if (removedPattern == 3) {
+        float2 q = fract(p / (1.6 * sw)) - 0.5;
+        return mix(base, alt, step(0.28, length(q)));
+    }
+    return base;
+}
+
 half4 main(float2 p) {
     float3 c = adjust(float3(image.eval(p).rgb));
     float m = float(maskTex.eval(p).r);
@@ -169,7 +236,7 @@ half4 main(float2 p) {
         c = mix(c, float3(1.0), paper);
         float t = inkThr(p);
         float ink = crisp > 0.5 ? inkAmount(p) : 1.0 - smoothstep(t - inkSoftness, t + inkSoftness, li);
-        c = mix(c, float3(inkColor.rgb), ink);
+        c = mix(c, blendInk(c, float3(inkColor.rgb)), ink);
     } else if (mode == 2) {
         // Line art: soft threshold of a pre-blurred image -> smooth anti-aliased curves.
         float ink = inkAmount(p);
@@ -178,12 +245,11 @@ half4 main(float2 p) {
     }
     if (crisp > 0.5 && mode == 0) {
         // Crisp black lines: the ink drawn opaque with a sharp edge (the halo was removed on the CPU).
-        c = mix(c, float3(inkColor.rgb), inkAmount(p));
+        c = mix(c, blendInk(c, float3(inkColor.rgb)), inkAmount(p));
     } else if (inkOverlay > 0.0) {
-        // Ink overlay: the smooth line-art layer multiplied onto the colors (crisp outlines,
-        // colors untouched where there is no ink).
-        float3 layer = mix(float3(1.0), float3(inkColor.rgb), inkAmount(p));
-        c *= mix(float3(1.0), layer, inkOverlay);
+        // Ink overlay: the smooth line-art layer laid onto the colors with the blend mode
+        // (crisp outlines, colors untouched where there is no ink).
+        c = mix(c, blendInk(c, float3(inkColor.rgb)), inkAmount(p) * inkOverlay);
     }
 
     if (inkView > 0.5) {
@@ -193,17 +259,27 @@ half4 main(float2 p) {
         c = mix(c, tintC, min(abs(bv), 1.0) * 0.55);
     }
 
+    if (cleanupView > 0.5) {
+        // Outline cleanup review: the drawing in gray, outside the selection dimmed,
+        // what the cleanup would remove in red.
+        float g = dot(c, LUMA);
+        float3 gray = float3(0.12 + 0.76 * g);
+        float3 col = mix(gray * 0.4, gray, m);
+        col = mix(col, float3(0.95, 0.1, 0.1), float(removedTex.eval(p).r) * 0.85);
+        return half4(half3(col), 1.0);
+    }
+
     if (maskView > 0.5) {
-        // Selection view: removed areas stay visible, tinted with alternating light/dark red stripes.
-        float stripe = step(0.5, fract((p.x + p.y) / (2.0 * stripeWidth)));
-        float3 red = mix(float3(1.0, 0.62, 0.62), float3(0.72, 0.08, 0.10), stripe);
-        float3 tinted = mix(c, red, 0.6);
+        // Selection view: removed areas stay visible, tinted with the removed-area style.
+        float3 tinted = mix(c, removedTint(p), removedOpacity);
         return half4(half3(mix(tinted, c, alpha)), 1.0);
     }
 
-    // Foreground over border: premultiplied "over".
+    // Foreground over border: premultiplied "over"; the inside fill may have its own color.
+    float3 bc = float3(borderColor.rgb);
+    if (hasInner > 0.5) bc = mix(bc, float3(borderFill.rgb), float(innerTex.eval(p).r));
     float outA = alpha + b * (1.0 - alpha);
-    float3 outC = c * alpha + float3(borderColor.rgb) * b * (1.0 - alpha);
+    float3 outC = c * alpha + bc * b * (1.0 - alpha);
     return half4(half3(outC), half(outA));
 }
 """

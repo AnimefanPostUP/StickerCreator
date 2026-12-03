@@ -13,6 +13,50 @@ enum class RenderMode(val label: String) {
     LINE_ART("Line art"),
 }
 
+/** How the ink color is combined with the colors below it (Color / High contrast). */
+@Serializable
+enum class InkBlend(val label: String) {
+    NORMAL("Normal"), MULTIPLY("Multiply"), SCREEN("Screen"), OVERLAY("Overlay"),
+    DARKEN("Darken"), LIGHTEN("Lighten"), ADD("Additive"), SUBTRACT("Subtract"),
+    DIFFERENCE("Difference"), SOFT_LIGHT("Soft light"), HARD_LIGHT("Hard light"),
+    COLOR_DODGE("Color dodge"), COLOR_BURN("Color burn"),
+}
+
+/**
+ * Keys for effects that can be switched off without losing their value ([EditSettings.off]).
+ * `g:` keys switch off a whole category.
+ */
+object Fx {
+    const val TONE = "g:tone"
+    const val COLOR = "g:color"
+    const val DETAIL = "g:detail"
+    const val BORDER = "g:border"
+
+    const val EXPOSURE = "exposure"
+    const val CONTRAST = "contrast"
+    const val SHADOWS = "shadows"
+    const val HIGHLIGHTS = "highlights"
+    const val PAPER = "paperFlatten"
+    const val TEMPERATURE = "temperature"
+    const val TINT = "tint"
+    const val HUE = "hue"
+    const val SATURATION = "saturation"
+    const val COLOR_SMOOTH = "colorSmooth"
+    const val COLOR_LEVELS = "colorLevels"
+    const val SHARPEN = "sharpen"
+    const val CLARITY = "clarity"
+    const val TEXTURE = "texture"
+    const val DENOISE = "denoiseLuma"
+    const val COLOR_NOISE = "denoiseColor"
+    const val LINE_SMOOTH = "lineSmoothing"
+    const val INK_OVERLAY = "inkOverlay"
+    const val GAPS = "gapClose"
+    const val EDGE_SMOOTH = "edgeSmooth"
+    const val SPECKS = "minSpeck"
+    const val BORDER_WIDTH = "borderWidth"
+    const val BORDER_BRIDGE = "borderBridge"
+}
+
 /**
  * All user-adjustable parameters. Size-dependent values are stored resolution independent
  * (0..1 sliders) and converted to pixels by [toPixels] so preview and full-res export match.
@@ -80,7 +124,53 @@ data class EditSettings(
     /** Fill every transparent area enclosed by the sticker (holes, gaps the border closed). */
     val borderFillInside: Boolean = false,
     val borderBridge: Float = 0f,      // 0..1 fills narrow slits / inner corners of the outline
+    /** Color of the filled inside (holes, enclosed gaps) away from the outer edge; null = border color. */
+    val borderFillColorArgb: Int? = null,
+    /** How the ink color is laid onto the colors. */
+    val inkBlend: InkBlend = InkBlend.NORMAL,
+    /** Effects / categories switched off (see [Fx]); their values are kept. */
+    val off: Set<String> = emptySet(),
 ) {
+    /** Whether effect [key] (in category [group]) is on. */
+    fun isOn(key: String, group: String? = null) = key !in off && (group == null || group !in off)
+
+    /** The settings actually rendered: switched-off effects at their neutral value. */
+    fun effective(): EditSettings {
+        if (off.isEmpty()) return this
+        fun on(k: String, g: String? = null) = isOn(k, g)
+        return copy(
+            exposure = if (on(Fx.EXPOSURE, Fx.TONE)) exposure else 0f,
+            contrast = if (on(Fx.CONTRAST, Fx.TONE)) contrast else 0f,
+            shadows = if (on(Fx.SHADOWS, Fx.TONE)) shadows else 0f,
+            highlights = if (on(Fx.HIGHLIGHTS, Fx.TONE)) highlights else 0f,
+            paperFlatten = if (on(Fx.PAPER, Fx.TONE)) paperFlatten else 0f,
+            temperature = if (on(Fx.TEMPERATURE, Fx.COLOR)) temperature else 0f,
+            tint = if (on(Fx.TINT, Fx.COLOR)) tint else 0f,
+            hue = if (on(Fx.HUE, Fx.COLOR)) hue else 0f,
+            saturation = if (on(Fx.SATURATION, Fx.COLOR)) saturation else 0f,
+            colorSmooth = if (on(Fx.COLOR_SMOOTH, Fx.COLOR)) colorSmooth else 0f,
+            colorLevels = if (on(Fx.COLOR_LEVELS, Fx.COLOR)) colorLevels else 0,
+            sharpenAmount = if (on(Fx.SHARPEN, Fx.DETAIL)) sharpenAmount else 0f,
+            clarity = if (on(Fx.CLARITY, Fx.DETAIL)) clarity else 0f,
+            texture = if (on(Fx.TEXTURE, Fx.DETAIL)) texture else 0f,
+            denoiseLuma = if (on(Fx.DENOISE, Fx.DETAIL)) denoiseLuma else 0f,
+            denoiseColor = if (on(Fx.COLOR_NOISE, Fx.DETAIL)) denoiseColor else 0f,
+            lineSmoothing = if (on(Fx.LINE_SMOOTH)) lineSmoothing else 0f,
+            inkOverlay = if (on(Fx.INK_OVERLAY)) inkOverlay else 0f,
+            gapClose = if (on(Fx.GAPS)) gapClose else 0f,
+            edgeSmooth = if (on(Fx.EDGE_SMOOTH)) edgeSmooth else 0f,
+            minSpeck = if (on(Fx.SPECKS)) minSpeck else 0f,
+            borderWidth = if (on(Fx.BORDER_WIDTH, Fx.BORDER)) borderWidth else 0f,
+            borderBridge = if (on(Fx.BORDER_BRIDGE, Fx.BORDER)) borderBridge else 0f,
+            borderFillInside = borderFillInside && on(Fx.BORDER),
+            off = emptySet(),
+        )
+    }
+
+    /** Switches [key] on or off; switching on also switches its category [group] on. */
+    fun toggled(key: String, on: Boolean, group: String? = null): EditSettings =
+        copy(off = if (on) off - key - setOfNotNull(group) else off + key)
+
     /** Pixel values for an image whose shorter side is [shortSide] px. */
     fun toPixels(shortSide: Int) = PixelParams(
         // Quadratic: fine control for small gaps, up to 8% of the image for sketchy open outlines.

@@ -10,7 +10,16 @@ import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.subspace.stickercreator.data.AppPrefs
 import com.subspace.stickercreator.data.EditSettings
+import com.subspace.stickercreator.data.SelectTool
+import com.subspace.stickercreator.data.ToolPrefs
+import com.subspace.stickercreator.image.ViewOptions
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
 import com.subspace.stickercreator.data.EditorDoc
 import com.subspace.stickercreator.data.Preset
 import com.subspace.stickercreator.data.PresetRepository
@@ -68,9 +77,29 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val inkView: Boolean = false,
         /** Unprocessed source at preview size (for the before/after compare bar). */
         val original: Bitmap? = null,
+        /** Outline cleanup under review (not applied yet), with the strokes that protect areas. */
+        val cleanup: SelectionOp? = null,
+        /** Selection outline: closed polygons, normalized x,y pairs. */
+        val outline: List<FloatArray> = emptyList(),
+        /** Outline of the last adjustable brush step's area, same format. */
+        val stepOutline: List<FloatArray> = emptyList(),
     )
 
     val presets = PresetRepository(app)
+    val appPrefs = AppPrefs.get(app)
+
+    /** Tool settings of the open project, with a counter that changes on every (re)load. */
+    private val _tools = MutableStateFlow<Pair<Int, ToolPrefs>?>(null)
+    val tools: StateFlow<Pair<Int, ToolPrefs>?> = _tools.asStateFlow()
+
+    /** Low-resolution preview per [Preset.id]. */
+    private val _thumbs = MutableStateFlow<Map<String, Bitmap>>(emptyMap())
+    val thumbs: StateFlow<Map<String, Bitmap>> = _thumbs.asStateFlow()
+    private var thumbJob: Job? = null
+    private var thumbKey: Any? = null
+    private var thumbPipeline: StickerPipeline? = null
+    private val thumbRenderer = GpuRenderer()
+    private val thumbMutex = Mutex()
 
     private val _ui = MutableStateFlow(Ui())
     val ui: StateFlow<Ui> = _ui.asStateFlow()
@@ -96,6 +125,14 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 render()
             }
         }
+        // the removed-area style is drawn by the shader
+        viewModelScope.launch {
+            appPrefs.settings.map { it.overlaysOn && it.showRemoved }.distinctUntilChanged().collect { setMaskView(it) }
+        }
+        viewModelScope.launch {
+            appPrefs.settings.map { listOf(it.removedArgb, it.removedOpacity, it.removedPattern) }
+                .distinctUntilChanged().drop(1).collect { if (_ui.value.maskView) requestRender() }
+        }
     }
 
     // ---------------- loading ----------------
@@ -110,8 +147,17 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 _ui.update { it.copy(message = "Project not found") }
                 return@launch
             }
-            history.clear(); history += m.doc; hIndex = 0
-            _ui.update { it.copy(doc = m.doc, canUndo = false, canRedo = false) }
+            var doc = m.doc
+            // a new project: start with the automatic preset, if one is set
+            if (doc == EditorDoc()) {
+                appPrefs.settings.value.autoPreset?.let(presets::find)?.let { p ->
+                    doc = doc.copy(settings = p.settings)
+                    Project.saveDoc(dir, doc)
+                }
+            }
+            _tools.value = ((_tools.value?.first ?: 0) + 1) to ToolPrefs.load(dir)
+            history.clear(); history += doc; hIndex = 0
+            _ui.update { it.copy(doc = doc, canUndo = false, canRedo = false, cleanup = null) }
             loadSource(dir, m.version, m.frames.size + 1)
         }
     }
@@ -132,6 +178,11 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 pipeline?.close()
                 pipeline = StickerPipeline(src)
             }
+            thumbMutex.withLock {
+                thumbPipeline?.close()
+                thumbPipeline = null
+                thumbKey = null
+            }
             src
         }
         result.onSuccess { src ->
@@ -149,15 +200,30 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val p = pipeline ?: return
         val state = _ui.value
         _ui.update { it.copy(processing = true) }
+        val prefs = appPrefs.settings.value
+        val view = ViewOptions(
+            maskView = state.maskView,
+            inkView = state.inkView,
+            removedArgb = prefs.removedArgb,
+            removedOpacity = prefs.removedOpacity,
+            removedPattern = prefs.removedPattern.ordinal,
+        )
+        var outline: List<FloatArray>? = null
+        var stepOutline: List<FloatArray>? = null
         val bmp = runCatching {
             mutex.withLock {
-                val layers = p.prepare(state.doc)
-                renderer.render(layers, state.doc.settings, state.maskView, state.inkView)
+                val doc = state.doc.copy(settings = state.doc.settings.effective())
+                val layers = p.prepare(doc, state.cleanup)
+                outline = p.currentOutline()
+                stepOutline = p.currentStepOutline()
+                renderer.render(layers, doc.settings, view)
             }
         }
         _ui.update {
             it.copy(
                 preview = bmp.getOrNull() ?: it.preview,
+                outline = outline ?: it.outline,
+                stepOutline = stepOutline ?: it.stepOutline,
                 processing = false,
                 message = bmp.exceptionOrNull()?.let { e -> "Render failed: ${e.message}" } ?: it.message,
             )
@@ -245,6 +311,88 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         requestRender()
     }
 
+    // ---------------- outline cleanup review ----------------
+
+    /** Starts reviewing an outline cleanup: the preview shows what it would remove. */
+    fun startCleanup(tolerance: Float?, gapClose: Float?) {
+        _ui.update {
+            it.copy(cleanup = SelectionOp(SelectTool.CLEANUP, SelectMode.ADD, emptyList(), tolerance = tolerance, gapClose = gapClose))
+        }
+        requestRender()
+    }
+
+    /** Changes the cleanup under review (sensitivity, protect strokes). */
+    fun adjustCleanup(change: (SelectionOp) -> SelectionOp) {
+        val c = _ui.value.cleanup ?: return
+        _ui.update { it.copy(cleanup = change(c)) }
+        requestRender()
+    }
+
+    fun cancelCleanup() {
+        _ui.update { it.copy(cleanup = null) }
+        requestRender()
+    }
+
+    fun applyCleanup() {
+        val c = _ui.value.cleanup ?: return
+        _ui.update { it.copy(cleanup = null) }
+        addOp(c)
+    }
+
+    // ---------------- tools, colors ----------------
+
+    fun saveTools(prefs: ToolPrefs) {
+        val dir = projectDir ?: return
+        val cur = _tools.value ?: return
+        _tools.value = cur.first to prefs
+        viewModelScope.launch(Dispatchers.IO) { ToolPrefs.save(dir, prefs) }
+    }
+
+    /** Color at normalized [x], [y]: the rendered preview, or the photo where that is transparent. */
+    fun sampleColor(x: Float, y: Float): Int? {
+        val s = _ui.value
+        fun at(b: Bitmap?): Int? {
+            if (b == null || x !in 0f..1f || y !in 0f..1f) return null
+            val px = (x * b.width).toInt().coerceIn(0, b.width - 1)
+            val py = (y * b.height).toInt().coerceIn(0, b.height - 1)
+            return b.getPixel(px, py)
+        }
+        val c = at(s.preview)
+        val picked = if (c != null && (c ushr 24) >= 128) c else at(s.original) ?: return null
+        return picked or 0xFF000000.toInt()
+    }
+
+    // ---------------- presets ----------------
+
+    fun movePreset(p: Preset, delta: Int) = presets.move(p, delta)
+
+    /** Renders small previews of [list] with the current selection (latest request wins). */
+    fun requestThumbnails(list: List<Preset>) {
+        val src = _ui.value.original ?: return
+        val doc = _ui.value.doc
+        val key = listOf(list.map { it.id to it.settings }, doc.ops, doc.inkOps, loadedVersion)
+        if (key == thumbKey) return
+        thumbKey = key
+        thumbJob?.cancel()
+        thumbJob = viewModelScope.launch(Dispatchers.Default) {
+            thumbMutex.withLock {
+                val pipe = thumbPipeline ?: run {
+                    val f = THUMB_MAX.toFloat() / max(src.width, src.height)
+                    val small = Bitmap.createScaledBitmap(
+                        src, max(1, (src.width * f).roundToInt()), max(1, (src.height * f).roundToInt()), true,
+                    )
+                    StickerPipeline(small)
+                }.also { thumbPipeline = it }
+                for (p in list) {
+                    ensureActive()
+                    val d = doc.copy(settings = p.settings.effective())
+                    val bmp = runCatching { thumbRenderer.render(pipe.prepare(d), d.settings) }.getOrNull() ?: continue
+                    _thumbs.update { it + (p.id to bmp) }
+                }
+            }
+        }
+    }
+
     fun applyPreset(p: Preset) {
         edit { it.copy(settings = p.settings) }
         _ui.update { it.copy(message = "Preset “${p.name}” applied") }
@@ -301,10 +449,11 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 Log.i(EXPORT_TAG, "source ${full.width}x${full.height} (${ms()} ms)")
                 step(0.1f, "Cutting out and applying edits (${full.width} × ${full.height})…")
                 val out = StickerPipeline(full).use { p ->
-                    val layers = p.prepare(doc)
+                    val eff = doc.copy(settings = doc.settings.effective())
+                    val layers = p.prepare(eff)
                     Log.i(EXPORT_TAG, "layers prepared (${ms()} ms)")
                     step(0.75f, "Rendering…")
-                    GpuRenderer().use { it.render(layers, doc.settings) }
+                    GpuRenderer().use { it.render(layers, eff.settings) }
                 }
                 Log.i(EXPORT_TAG, "rendered ${out.width}x${out.height} (${ms()} ms)")
                 step(0.85f, "Trimming and scaling…")
@@ -386,10 +535,13 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() {
         renderer.close()
         pipeline?.close()
+        thumbRenderer.close()
+        thumbPipeline?.close()
     }
 
     companion object {
         private const val EXPORT_TAG = "Export"
         private const val MAX_HISTORY = 100
+        private const val THUMB_MAX = 220
     }
 }
