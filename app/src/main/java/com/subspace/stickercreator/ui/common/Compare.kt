@@ -26,6 +26,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
@@ -47,12 +48,19 @@ class CompareState {
  * Draws [before] left of the bar and [drawAfter] right of it, plus the bar with its knob.
  * [d] = where the image is displayed.
  */
-fun DrawScope.drawCompare(state: CompareState, d: Rect, before: ImageBitmap, drawAfter: DrawScope.() -> Unit) {
+fun DrawScope.drawCompare(
+    state: CompareState,
+    d: Rect,
+    before: ImageBitmap,
+    drawAfter: DrawScope.() -> Unit,
+    /** The image is drawn rotated by this (degrees, around its center); the split stays vertical. */
+    rotation: Float = 0f,
+) {
     val sx = state.screenX(d, size.width)
     val dstOffset = IntOffset(d.left.toInt(), d.top.toInt())
     val dstSize = IntSize(d.width.toInt(), d.height.toInt())
-    clipRect(right = sx) { drawImage(before, dstOffset = dstOffset, dstSize = dstSize) }
-    clipRect(left = sx) { drawAfter() }
+    clipRect(right = sx) { rotate(rotation, d.center) { drawImage(before, dstOffset = dstOffset, dstSize = dstSize) } }
+    clipRect(left = sx) { rotate(rotation, d.center) { drawAfter() } }
     val dp = density
     drawLine(Color.Black.copy(alpha = 0.5f), Offset(sx, 0f), Offset(sx, size.height), 4f * dp)
     drawLine(Color.White, Offset(sx, 0f), Offset(sx, size.height), 2f * dp)

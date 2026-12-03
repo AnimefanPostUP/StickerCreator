@@ -166,6 +166,11 @@ data class EditorDoc(
     val retouch: List<RetouchOp> = emptyList(),
     /** Retouch tab, edge fix: local strength painting (stronger / weaker / reset), applied in order. */
     val edgeOps: List<InkOp> = emptyList(),
+    /**
+     * Rotation of the sticker in degrees (clockwise, -180..180). Only shown rotated in the editor
+     * (all edits stay in the photo's own orientation); applied to the image when it is exported.
+     */
+    val rotation: Float = 0f,
 ) {
     /** What is rendered: switched-off effects neutral, retouching dropped when its tab is off. */
     fun effective(): EditorDoc = copy(

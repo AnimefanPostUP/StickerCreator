@@ -10,6 +10,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateRotation
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
@@ -74,6 +75,35 @@ fun fitRect(container: IntSize, imgW: Int, imgH: Int): Rect {
     return Rect(l, t, l + w, t + h)
 }
 
+/**
+ * Like [fitRect], but scaled so the image rotated by [deg] degrees around its center still fits
+ * into the container. The returned rect is the unrotated image (rotate it around its center).
+ */
+fun fitRectRotated(container: IntSize, imgW: Int, imgH: Int, deg: Float): Rect {
+    if (deg == 0f) return fitRect(container, imgW, imgH)
+    if (imgW <= 0 || imgH <= 0 || container.width == 0) return Rect.Zero
+    val rad = Math.toRadians(deg.toDouble())
+    val c = kotlin.math.abs(kotlin.math.cos(rad)).toFloat()
+    val s = kotlin.math.abs(kotlin.math.sin(rad)).toFloat()
+    val sc = min(container.width / (imgW * c + imgH * s), container.height / (imgW * s + imgH * c))
+    val w = imgW * sc
+    val h = imgH * sc
+    val l = (container.width - w) / 2
+    val t = (container.height - h) / 2
+    return Rect(l, t, l + w, t + h)
+}
+
+/** Rotates [p] by [deg] degrees (clockwise on screen) around [pivot]. */
+fun rotateAround(p: Offset, pivot: Offset, deg: Float): Offset {
+    if (deg == 0f) return p
+    val rad = Math.toRadians(deg.toDouble())
+    val c = kotlin.math.cos(rad).toFloat()
+    val s = kotlin.math.sin(rad).toFloat()
+    val dx = p.x - pivot.x
+    val dy = p.y - pivot.y
+    return Offset(pivot.x + dx * c - dy * s, pivot.y + dx * s + dy * c)
+}
+
 /** Container position -> normalized image coordinates for a displayed rect. */
 fun Rect.toNormalized(p: Offset) = Offset((p.x - left) / width, (p.y - top) / height)
 
@@ -94,6 +124,12 @@ fun Modifier.zoomAndTools(
     onCancel: () -> Unit = {},
     /** Maps touch positions into the coordinates the zoom and tools work in (side-by-side view). */
     mapPosition: (Offset) -> Offset = { it },
+    /**
+     * Two-finger twist (degrees, clockwise; one call per move) alongside the zoom / pan, null = not
+     * used. [onMultiEnd] follows when the fingers are lifted.
+     */
+    onMultiRotate: ((Float) -> Unit)? = null,
+    onMultiEnd: () -> Unit = {},
 ): Modifier {
     val map by rememberUpdatedState(mapPosition)
     val start by rememberUpdatedState(onStart)
@@ -101,6 +137,8 @@ fun Modifier.zoomAndTools(
     val end by rememberUpdatedState(onEnd)
     val cancel by rememberUpdatedState(onCancel)
     val tool by rememberUpdatedState(toolActive)
+    val twist by rememberUpdatedState(onMultiRotate)
+    val twistEnd by rememberUpdatedState(onMultiEnd)
     return pointerInput(zoom) {
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
@@ -120,6 +158,7 @@ fun Modifier.zoomAndTools(
                         if (useTool) cancel()
                     }
                     zoom.transform(map(ev.calculateCentroid(useCurrent = true)), ev.calculatePan(), ev.calculateZoom())
+                    twist?.let { t -> ev.calculateRotation().let { if (it != 0f) t(it) } }
                     ev.changes.forEach { it.consume() }
                 } else if (!multi) {
                     val ch = pressed[0]
@@ -132,6 +171,7 @@ fun Modifier.zoomAndTools(
                 }
             }
             if (useTool && !multi) end(maxMove < 14f, last)
+            if (multi) twistEnd()
         }
     }
 }

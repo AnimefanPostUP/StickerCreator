@@ -24,6 +24,9 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.AddAPhoto
+import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.Rotate90DegreesCcw
+import androidx.compose.material.icons.filled.Rotate90DegreesCw
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.BlurLinear
 import androidx.compose.material.icons.filled.BlurOn
@@ -65,6 +68,8 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconToggleButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -199,6 +204,7 @@ fun EditorScreen(
     var compareOn by remember { mutableStateOf(false) }
     var viewSheet by remember { mutableStateOf<ViewSheetTab?>(null) }
     var settingsOpen by remember { mutableStateOf(false) }
+    var rotateOpen by remember { mutableStateOf(false) }
     val s = ui.doc.settings
     val fx = FxToggles(s, vm)
 
@@ -237,11 +243,12 @@ fun EditorScreen(
     LaunchedEffect(tab, presets, ui.doc.ops, ui.doc.inkOps, ui.original) {
         if (tab == EditorTab.PRESETS) vm.requestThumbnails(presets)
     }
-    BackHandler(enabled = cleanup || eyedrop != null || viewSheet != null || colorReq != null || settingsOpen) {
+    BackHandler(enabled = cleanup || eyedrop != null || viewSheet != null || colorReq != null || settingsOpen || rotateOpen) {
         when {
             eyedrop != null -> eyedrop = null
             colorReq != null -> cancelColor()
             settingsOpen -> settingsOpen = false
+            rotateOpen -> rotateOpen = false
             viewSheet != null -> viewSheet = null
             else -> vm.cancelCleanup()
         }
@@ -303,7 +310,18 @@ fun EditorScreen(
                             ctx.startActivity(Intent.createChooser(send, "Share sticker"))
                         }) { Icon(Icons.Filled.Share, "Share") }
                     }
-                    IconButton(onClick = { settingsOpen = !settingsOpen; viewSheet = null }) {
+                    // rotate: on = one finger turns the image, the rotate panel shows at the bottom
+                    IconToggleButton(
+                        checked = rotateOpen && !cleanup,
+                        onCheckedChange = { on -> rotateOpen = on; if (on) { settingsOpen = false; viewSheet = null } },
+                        enabled = !cleanup,
+                    ) {
+                        Icon(
+                            Icons.Filled.Rotate90DegreesCw, "Rotate",
+                            tint = if (rotateOpen || ui.doc.rotation != 0f) MaterialTheme.colorScheme.primary else LocalContentColor.current,
+                        )
+                    }
+                    IconButton(onClick = { settingsOpen = !settingsOpen; viewSheet = null; rotateOpen = false }) {
                         Icon(Icons.Filled.Settings, "Settings")
                     }
                     if (ui.exporting) {
@@ -345,6 +363,8 @@ fun EditorScreen(
                     showOutline = !cleanup && prefs.overlaysOn && prefs.showOutline,
                     showStepOutline = tab == EditorTab.SELECT && !cleanup,
                     brushPreview = brushPreview,
+                    rotation = ui.doc.rotation,
+                    onRotate = if (rotateOpen && !cleanup) { deg, final -> vm.setRotation(snapRotation(deg), final) } else null,
                     onPick = eyedrop?.let { r ->
                         { n ->
                             vm.sampleColor(n.x, n.y)?.let { c ->
@@ -383,7 +403,7 @@ fun EditorScreen(
                         compareOn = compareOn, sideBySide = prefs.compareSideBySide, onCompare = { compareOn = it },
                         backgroundOn = prefs.backgroundOn,
                         onBackground = { v -> vm.appPrefs.update { it.copy(backgroundOn = v) } },
-                        onHold = { viewSheet = it; settingsOpen = false },
+                        onHold = { viewSheet = it; settingsOpen = false; rotateOpen = false },
                         modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
                     )
                 }
@@ -602,6 +622,27 @@ fun EditorScreen(
             maxContentHeight = 420.dp,
             header = { Text("Settings", fontSize = 16.sp, fontWeight = FontWeight.Medium) },
         ) { SettingsPanel(prefs, vm.appPrefs, presets, onColor = ::openColor) }
+        // rotate (top bar): hovering over the bottom while one finger turns the image
+        HoverPanel(
+            visible = rotateOpen && !cleanup,
+            onClose = { rotateOpen = false },
+            modifier = Modifier.align(Alignment.BottomCenter),
+            maxContentHeight = 260.dp,
+            header = {
+                Text("Rotate", fontSize = 16.sp, fontWeight = FontWeight.Medium)
+                Text(
+                    "  %.1f°".format(ui.doc.rotation), fontSize = 14.sp,
+                    color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    onClick = { vm.setRotation(0f, true) },
+                    enabled = ui.doc.rotation != 0f,
+                ) {
+                    Icon(Icons.Filled.RestartAlt, null, Modifier.size(18.dp))
+                    Text(" Reset", fontSize = 13.sp)
+                }
+            },
+        ) { RotatePanel(ui.doc.rotation, vm) }
         // color picker hovering over the bottom; the preview above stays visible and live
         colorReq?.let { r ->
             ColorPickerPanel(
@@ -705,6 +746,42 @@ private fun EditSettings.withInkColor(c: Int): EditSettings {
     val needsOverlay = mode == RenderMode.COLOR && !crispInk && (inkOverlay == 0f || !isOn(Fx.INK_OVERLAY))
     return if (!needsOverlay) copy(inkColorArgb = c)
     else copy(inkColorArgb = c, inkOverlay = if (inkOverlay == 0f) 1f else inkOverlay, off = off - Fx.INK_OVERLAY)
+}
+
+/** Snaps to the straight angles (0°, ±90°, 180°) when within a few degrees of them. */
+private fun snapRotation(deg: Float): Float {
+    val straight = (deg / 90f).roundToInt() * 90f
+    return if (kotlin.math.abs(deg - straight) < 3f) straight else deg
+}
+
+/** Rotate panel: fine angle, quarter turns, and what the rotation does. */
+@Composable
+private fun RotatePanel(rotation: Float, vm: EditorViewModel) {
+    CompactSlider(
+        "Angle", rotation, -180f..180f, 0f,
+        { v -> vm.setRotation(snapRotation(v), false) }, vm::commit, "%.1f°",
+        icon = Icons.Filled.Rotate90DegreesCw, track = Tracks.Plain,
+    )
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(onClick = { vm.setRotation(rotation - 90f, true) }, modifier = Modifier.weight(1f).height(34.dp)) {
+            Icon(Icons.Filled.Rotate90DegreesCcw, null, Modifier.size(18.dp))
+            Text("  −90°", fontSize = 12.sp)
+        }
+        OutlinedButton(onClick = { vm.setRotation(rotation + 90f, true) }, modifier = Modifier.weight(1f).height(34.dp)) {
+            Icon(Icons.Filled.Rotate90DegreesCw, null, Modifier.size(18.dp))
+            Text("  +90°", fontSize = 12.sp)
+        }
+    }
+    Spacer(Modifier.height(4.dp))
+    Hint(
+        "Drag on the image with one finger, or twist two fingers, to turn it around its center (it snaps " +
+            "at 0°, 90° and 180°); two fingers also still zoom and pan.",
+    )
+    Hint(
+        "The rotation is only shown here: the photo, the cutout and all edits stay as they are, and the " +
+            "tools keep working while the image is shown rotated. Saving the PNG applies the rotation, " +
+            "the empty corners stay transparent and the sticker is trimmed tight again.",
+    )
 }
 
 @Composable

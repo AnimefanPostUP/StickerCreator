@@ -50,6 +50,10 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.cos
+import kotlin.math.sin
 import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlin.math.min
@@ -247,6 +251,16 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     fun setLive(change: (EditorDoc) -> EditorDoc) {
         _ui.update { it.copy(doc = change(it.doc), exportedUri = null) }
         requestRender()
+    }
+
+    /**
+     * Sets the view rotation (degrees, clockwise). Only a display / export setting: nothing is
+     * re-rendered. [final] = gesture finished (one undo step).
+     */
+    fun setRotation(deg: Float, final: Boolean) {
+        val r = normalizeDegrees(deg)
+        _ui.update { it.copy(doc = it.doc.copy(rotation = r), exportedUri = null) }
+        if (final) commit()
     }
 
     fun updateSettings(change: (EditSettings) -> EditSettings) = setLive { it.copy(settings = change(it.settings)) }
@@ -534,7 +548,12 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 out!!
                 Log.i(EXPORT_TAG, "rendered ${out.width}x${out.height} (${ms()} ms)")
                 step(0.85f, "Trimming and scaling…")
-                val trimmed = trimTransparent(out, padding = 8)
+                // trimmed before rotating (a smaller bitmap to rotate), and again after it
+                var trimmed = trimTransparent(out, padding = 8)
+                if (doc.rotation != 0f) {
+                    trimmed = trimTransparent(rotateBitmap(trimmed, doc.rotation), padding = 8)
+                    Log.i(EXPORT_TAG, "rotated by ${doc.rotation}°")
+                }
                 Log.i(EXPORT_TAG, "trimmed ${trimmed.width}x${trimmed.height}")
                 val sized = when {
                     square -> fitSquare(trimmed, width ?: max(trimmed.width, trimmed.height))
@@ -590,7 +609,12 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val border = (ui.doc.settings.effective().toPixels(short).borderPx + 8f) / long
         val w = (x1 - x0) * ui.imageW / long + 2 * border
         val h = (y1 - y0) * ui.imageH / long + 2 * border
-        val extent = if (square) max(w, h) else w
+        // the rotated sticker's bounding box (rotation is applied after rendering)
+        val rad = Math.toRadians(ui.doc.rotation.toDouble())
+        val c = abs(cos(rad)).toFloat(); val s = abs(sin(rad)).toFloat()
+        val rw = w * c + h * s
+        val rh = w * s + h * c
+        val extent = if (square) max(rw, rh) else rw
         val need = width * EXPORT_OVERSAMPLE / extent
         return need.toInt().coerceIn(MIN_EXPORT_EDGE, StickerPipeline.EXPORT_MAX)
     }
@@ -625,6 +649,23 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val out = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         Utils.matToBitmap(dst, out)
         src.release(); dst.release()
+        return out
+    }
+
+    /**
+     * Rotates [bmp] by [deg] degrees clockwise (bilinear) onto a transparent bitmap large enough
+     * for the whole rotated image.
+     */
+    private fun rotateBitmap(bmp: Bitmap, deg: Float): Bitmap {
+        val m = android.graphics.Matrix().apply { setRotate(deg) }
+        val r = android.graphics.RectF(0f, 0f, bmp.width.toFloat(), bmp.height.toFloat())
+        m.mapRect(r)
+        val w = max(1, ceil(r.width()).toInt())
+        val h = max(1, ceil(r.height()).toInt())
+        m.postTranslate((w - r.width()) / 2 - r.left, (h - r.height()) / 2 - r.top)
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG or android.graphics.Paint.ANTI_ALIAS_FLAG)
+        android.graphics.Canvas(out).drawBitmap(bmp, m, paint)
         return out
     }
 
@@ -668,4 +709,12 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         private const val MAX_HISTORY = 100
         private const val THUMB_MAX = 220
     }
+}
+
+/** Angle in -180..180 degrees. */
+internal fun normalizeDegrees(deg: Float): Float {
+    var r = deg % 360f
+    if (r > 180f) r -= 360f
+    if (r <= -180f) r += 360f
+    return r
 }

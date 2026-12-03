@@ -59,6 +59,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.layout.onSizeChanged
@@ -78,11 +79,13 @@ import com.subspace.stickercreator.ui.common.CompareState
 import com.subspace.stickercreator.ui.common.ZoomState
 import com.subspace.stickercreator.ui.common.drawCompare
 import com.subspace.stickercreator.ui.common.drawPreviewBackground
-import com.subspace.stickercreator.ui.common.fitRect
+import com.subspace.stickercreator.ui.common.fitRectRotated
+import com.subspace.stickercreator.ui.common.rotateAround
 import com.subspace.stickercreator.ui.common.fromNormalized
 import com.subspace.stickercreator.ui.common.stripePhase
 import com.subspace.stickercreator.ui.common.toNormalized
 import com.subspace.stickercreator.ui.common.zoomAndTools
+import kotlin.math.atan2
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -105,6 +108,13 @@ internal fun EditorCanvas(
     brushPreview: BrushPreview? = null,
     /** Eyedropper: a tap reports the normalized position instead of using the tools. */
     onPick: ((Offset) -> Unit)? = null,
+    /** View rotation in degrees (clockwise): the image is shown rotated, touches are mapped back. */
+    rotation: Float = 0f,
+    /**
+     * Rotate mode: one finger turns the image around its center instead of using the tools;
+     * reports the new angle (unwrapped, degrees) and whether the gesture ended.
+     */
+    onRotate: ((deg: Float, final: Boolean) -> Unit)? = null,
     onOp: (SelectionOp) -> Unit,
 ) {
     var size by remember { mutableStateOf(IntSize.Zero) }
@@ -139,7 +149,10 @@ internal fun EditorCanvas(
         horizontal -> Offset(area.width.toFloat(), 0f)
         else -> Offset(0f, area.height.toFloat())
     }
-    fun display(): Rect = zoom.display(fitRect(area, ui.imageW, ui.imageH))
+    fun display(): Rect = zoom.display(fitRectRotated(area, ui.imageW, ui.imageH, rotation))
+    // panel position -> the same spot in the unrotated image's frame (what the tools work in)
+    fun unrotate(p: Offset): Offset = rotateAround(p, display().center, -rotation)
+    val rotDrag = remember { RotateDrag() }
     val toPanel: (Offset) -> Offset = { p ->
         when {
             !side -> p
@@ -156,22 +169,37 @@ internal fun EditorCanvas(
                 .onSizeChanged { size = it }
                 .zoomAndTools(
                     zoom = zoom,
-                    toolActive = (toolActive || onPick != null) && ui.imageW > 0,
+                    toolActive = (toolActive || onPick != null || onRotate != null) && ui.imageW > 0,
                     mapPosition = toPanel,
-                    onStart = { p ->
+                    onStart = { sp ->
+                        if (onRotate != null && onPick == null) {
+                            rotDrag.start(sp, display().center, rotation)
+                            return@zoomAndTools
+                        }
+                        val p = unrotate(sp)
                         if (onPick == null && brushing) {
                             tools.stroke.clear()
                             tools.stroke += display().toNormalized(p)
                         }
                     },
-                    onMove = { p ->
+                    onMove = { sp ->
+                        if (onRotate != null && onPick == null) {
+                            onRotate(rotDrag.move(sp), false)
+                            return@zoomAndTools
+                        }
+                        val p = unrotate(sp)
                         if (onPick == null && brushing) {
                             val d = display()
                             val last = tools.stroke.lastOrNull()
                             if (last == null || (d.fromNormalized(last) - p).getDistance() > 3f) tools.stroke += d.toNormalized(p)
                         }
                     },
-                    onEnd = { isTap, at ->
+                    onEnd = { isTap, sat ->
+                        if (onRotate != null && onPick == null) {
+                            onRotate(if (isTap) rotDrag.startAngle else rotDrag.move(sat), true)
+                            return@zoomAndTools
+                        }
+                        val at = unrotate(sat)
                         val d = display()
                         val n = d.toNormalized(at)
                         if (onPick != null) {
@@ -195,7 +223,13 @@ internal fun EditorCanvas(
                         }
                         tools.stroke.clear()
                     },
-                    onCancel = { tools.stroke.clear() },
+                    // rotate mode: twisting two fingers turns the image too (zoom / pan stay)
+                    onMultiRotate = if (onRotate != null && onPick == null) { d -> onRotate(rotDrag.turn(d), false) } else null,
+                    onMultiEnd = { if (onRotate != null && onPick == null) onRotate(rotDrag.current, true) },
+                    onCancel = {
+                        tools.stroke.clear()
+                        if (onRotate != null && onPick == null) onRotate(rotDrag.current, true)
+                    },
                 ),
         ) {
             if (image == null || ui.imageW == 0) return@Canvas
@@ -220,7 +254,8 @@ internal fun EditorCanvas(
                 }
                 brushPreview?.radius?.let { r ->
                     val px = r * min(ui.imageW, ui.imageH) * (d.width / ui.imageW)
-                    val c = Offset(area.width / 2f, area.height / 2f)
+                    // the panel's center, in the (rotated) drawing's frame
+                    val c = rotateAround(Offset(area.width / 2f, area.height / 2f), d.center, -rotation)
                     drawCircle(modeColor.copy(alpha = 0.25f), px, c)
                     drawCircle(Color.Black.copy(alpha = 0.6f), px, c, style = Stroke(3f * density))
                     drawCircle(Color.White, px, c, style = Stroke(1.5f * density))
@@ -229,13 +264,17 @@ internal fun EditorCanvas(
             val orig = originalImage
             if (side && orig != null) {
                 clipRect(0f, 0f, area.width.toFloat(), area.height.toFloat()) {
-                    drawImageIn(orig, d)
-                    overlays()
+                    rotate(rotation, d.center) {
+                        drawImageIn(orig, d)
+                        overlays()
+                    }
                 }
                 translate(second.x, second.y) {
                     clipRect(0f, 0f, area.width.toFloat(), area.height.toFloat()) {
-                        drawAfter()
-                        overlays()
+                        rotate(rotation, d.center) {
+                            drawAfter()
+                            overlays()
+                        }
                     }
                 }
                 val a = if (horizontal) Offset(second.x, 0f) else Offset(0f, second.y)
@@ -243,8 +282,15 @@ internal fun EditorCanvas(
                 drawLine(Color.Black.copy(alpha = 0.5f), a, b, 3f * density)
                 drawLine(Color.White, a, b, 1.5f * density)
             } else {
-                if (compare == CompareMode.SPLIT && orig != null) drawCompare(compareState, d, orig, drawAfter) else drawAfter()
-                overlays()
+                if (compare == CompareMode.SPLIT && orig != null) {
+                    drawCompare(compareState, d, orig, drawAfter, rotation)
+                    rotate(rotation, d.center) { overlays() }
+                } else {
+                    rotate(rotation, d.center) {
+                        drawAfter()
+                        overlays()
+                    }
+                }
             }
         }
         if (compare == CompareMode.SPLIT && originalImage != null && ui.imageW > 0 && size.width > 0) {
@@ -269,6 +315,43 @@ private fun PanelLabel(text: String, modifier: Modifier) {
         modifier = modifier.background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(4.dp))
             .padding(horizontal = 6.dp, vertical = 2.dp),
     )
+}
+
+/** One-finger rotation: the finger's angle around the image center, unwrapped across ±180°. */
+private class RotateDrag {
+    private var center = Offset.Zero
+    private var lastFinger = 0f
+    var startAngle = 0f
+        private set
+    var current = 0f
+        private set
+
+    private fun angleOf(p: Offset) = Math.toDegrees(atan2((p.y - center.y).toDouble(), (p.x - center.x).toDouble())).toFloat()
+
+    fun start(p: Offset, c: Offset, rotation: Float) {
+        center = c
+        lastFinger = angleOf(p)
+        startAngle = rotation
+        current = rotation
+    }
+
+    /** Two-finger twist by [deg]: continues from the current (unsnapped) angle. */
+    fun turn(deg: Float): Float {
+        current += deg
+        return current
+    }
+
+    fun move(p: Offset): Float {
+        // too close to the center: the angle jumps around, ignore
+        if ((p - center).getDistance() < 24f) return current
+        val a = angleOf(p)
+        var d = a - lastFinger
+        if (d > 180f) d -= 360f
+        if (d < -180f) d += 360f
+        lastFinger = a
+        current += d
+        return current
+    }
 }
 
 private fun DrawScope.drawImageIn(img: ImageBitmap, d: Rect) = drawImage(
