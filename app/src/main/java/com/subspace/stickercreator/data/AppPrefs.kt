@@ -63,6 +63,10 @@ data class AppSettings(
     val colorPickerChannels: Int = 0,
     /** Long edge (px) the editor works at; higher = sharper preview, slower and more memory. */
     val editorResolution: Int = DEFAULT_EDITOR_RESOLUTION,
+    /** Saving: sticker width (square: side) in px; 0 = original, -1 = editor resolution. */
+    val exportWidth: Int = 1024,
+    /** Saving: fit into a transparent square. */
+    val exportSquare: Boolean = false,
 ) {
     companion object {
         const val DEFAULT_PANEL_HEIGHT = 236f
@@ -71,6 +75,7 @@ data class AppSettings(
         const val MAX_PANEL_HEIGHT = 520f
         const val DEFAULT_EDITOR_RESOLUTION = 1600
         val EDITOR_RESOLUTIONS = listOf(1024, 1600, 2048, 2560, 3072)
+        val EXPORT_WIDTHS = listOf(512, 1024, 2048, 4096, 0, -1)
     }
 }
 

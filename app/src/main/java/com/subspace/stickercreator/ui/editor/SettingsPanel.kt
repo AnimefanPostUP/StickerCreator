@@ -35,12 +35,15 @@ import com.subspace.stickercreator.data.PreviewBackground
 import com.subspace.stickercreator.data.RemovedPattern
 import com.subspace.stickercreator.ui.common.ColorRequest
 import com.subspace.stickercreator.ui.common.ColorRow
+import com.subspace.stickercreator.ui.common.AutoPresetSetting
 import com.subspace.stickercreator.ui.common.CompactSlider
+import com.subspace.stickercreator.ui.common.EditorResolutionSetting
+import com.subspace.stickercreator.ui.common.ExportSizeSetting
 import com.subspace.stickercreator.ui.common.CompactToggle
 import com.subspace.stickercreator.ui.common.SectionDivider
 import com.subspace.stickercreator.ui.common.Tracks
 
-private val SUBTABS = listOf("Preview", "Layout", "Presets", "Controls")
+private val SUBTABS = listOf("Preview", "Layout", "Presets & saving", "Controls")
 
 /** App-wide settings, in sub-tabs. The reset button is always the first row (see the minimum panel height). */
 @Composable
@@ -71,23 +74,7 @@ internal fun SettingsPanel(
     SectionDivider()
     when (prefs.settingsTab) {
         0 -> {
-            Text("Editor resolution (long edge, px)", fontSize = 12.sp, fontWeight = FontWeight.Medium)
-            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().height(32.dp)) {
-                AppSettings.EDITOR_RESOLUTIONS.forEachIndexed { i, r ->
-                    SegmentedButton(
-                        selected = prefs.editorResolution == r,
-                        onClick = { app.update { it.copy(editorResolution = r) } },
-                        shape = SegmentedButtonDefaults.itemShape(i, AppSettings.EDITOR_RESOLUTIONS.size), icon = {},
-                    ) { Text("$r", fontSize = 10.sp, maxLines = 1) }
-                }
-            }
-            Text(
-                "The size the editor works at (default ${AppSettings.DEFAULT_EDITOR_RESOLUTION}). Higher: sharper preview and " +
-                    "brushes, and small stickers export straight from it, but every edit is slower and needs more memory " +
-                    "(2× the size = 4× the pixels). Photos smaller than this stay at their size. Saving still uses up to " +
-                    "full resolution when the sticker needs it.",
-                fontSize = 11.sp, lineHeight = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            EditorResolutionSetting(prefs, app)
             SectionDivider()
             Text("Background", fontSize = 12.sp, fontWeight = FontWeight.Medium)
             CompactToggle("Background on", prefs.backgroundOn) { v -> app.update { it.copy(backgroundOn = v) } }
@@ -117,17 +104,9 @@ internal fun SettingsPanel(
             )
         }
         2 -> {
-            Text("Apply automatically to new projects", fontSize = 12.sp, fontWeight = FontWeight.Medium)
-            PresetChoice("None", prefs.autoPreset == null) { app.update { it.copy(autoPreset = null) } }
-            presets.forEach { p ->
-                PresetChoice((if (p.builtIn) "" else "★ ") + p.name, prefs.autoPreset == p.id) {
-                    app.update { it.copy(autoPreset = p.id) }
-                }
-            }
-            Text(
-                "Used when a project is opened in the editor for the first time. ★ = your own presets.",
-                fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            AutoPresetSetting(prefs, app, presets)
+            SectionDivider()
+            ExportSizeSetting(prefs, app)
         }
         else -> {
             CompactToggle("Reset sliders with a double tap (hide reset buttons)", prefs.doubleTapReset) { v ->

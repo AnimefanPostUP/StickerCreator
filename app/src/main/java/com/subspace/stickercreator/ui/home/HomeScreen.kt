@@ -74,6 +74,14 @@ import com.subspace.stickercreator.image.BitmapIO
 import com.subspace.stickercreator.scan.Project
 import com.subspace.stickercreator.scan.ProjectManifest
 import kotlinx.coroutines.Dispatchers
+import androidx.activity.compose.BackHandler
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.runtime.collectAsState
+import androidx.compose.ui.text.font.FontWeight
+import com.subspace.stickercreator.data.AppPrefs
+import com.subspace.stickercreator.data.PresetRepository
+import com.subspace.stickercreator.ui.common.GeneralSettings
+import com.subspace.stickercreator.ui.common.HoverPanel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -109,6 +117,13 @@ fun HomeScreen(
         if (uri != null) videoUri = uri
     }
     var grid by remember { mutableStateOf(prefs.getBoolean("grid", false)) }
+    // app-wide settings (editor resolution, saving, preset for new projects)
+    var settingsOpen by remember { mutableStateOf(false) }
+    val appPrefs = remember { AppPrefs.get(ctx) }
+    val appSettings by appPrefs.settings.collectAsState()
+    val presetRepo = remember(settingsOpen) { PresetRepository(ctx) } // re-read: presets change in the editor
+    val presets by presetRepo.presets.collectAsState()
+    BackHandler(enabled = settingsOpen) { settingsOpen = false }
 
     LaunchedEffect(reload) {
         projects = withContext(Dispatchers.IO) {
@@ -150,6 +165,9 @@ fun HomeScreen(
                             }
                         }),
                     )
+                },
+                actions = {
+                    IconButton(onClick = { settingsOpen = !settingsOpen }) { Icon(Icons.Filled.Settings, "Settings") }
                 },
             )
         },
@@ -244,6 +262,13 @@ fun HomeScreen(
                 }
                 item(span = full) { Spacer(Modifier.padding(8.dp)) }
             }
+            HoverPanel(
+                visible = settingsOpen,
+                onClose = { settingsOpen = false },
+                modifier = Modifier.align(Alignment.BottomCenter),
+                maxContentHeight = 460.dp,
+                header = { Text("Settings", fontSize = 16.sp, fontWeight = FontWeight.Medium) },
+            ) { GeneralSettings(appSettings, appPrefs, presets) }
             if (importing) CircularProgressIndicator(Modifier.align(Alignment.Center))
         }
     }
