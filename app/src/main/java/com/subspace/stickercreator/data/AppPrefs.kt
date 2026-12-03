@@ -61,12 +61,16 @@ data class AppSettings(
     val colorPickerView: Int = 0,
     /** Color picker slider channels: 0 = RGB, 1 = HSL, 2 = HSV. */
     val colorPickerChannels: Int = 0,
+    /** Long edge (px) the editor works at; higher = sharper preview, slower and more memory. */
+    val editorResolution: Int = DEFAULT_EDITOR_RESOLUTION,
 ) {
     companion object {
         const val DEFAULT_PANEL_HEIGHT = 236f
         /** Always enough room for the settings tab's reset button. */
         const val MIN_PANEL_HEIGHT = 120f
         const val MAX_PANEL_HEIGHT = 520f
+        const val DEFAULT_EDITOR_RESOLUTION = 1600
+        val EDITOR_RESOLUTIONS = listOf(1024, 1600, 2048, 2560, 3072)
     }
 }
 

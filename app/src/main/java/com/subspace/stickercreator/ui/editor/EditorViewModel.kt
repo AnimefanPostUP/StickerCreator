@@ -11,6 +11,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.subspace.stickercreator.data.AppPrefs
+import com.subspace.stickercreator.data.AppSettings
 import com.subspace.stickercreator.data.EditSettings
 import com.subspace.stickercreator.data.SelectTool
 import com.subspace.stickercreator.data.ToolPrefs
@@ -128,6 +129,13 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 render()
             }
         }
+        // editor resolution changed: reload the image at the new size
+        viewModelScope.launch(Dispatchers.Default) {
+            appPrefs.settings.map { it.editorResolution }.distinctUntilChanged().drop(1).collect {
+                val dir = projectDir ?: return@collect
+                if (loadedVersion >= 0) loadSource(dir, loadedVersion, _ui.value.shots)
+            }
+        }
         // the removed-area style is drawn by the shader
         viewModelScope.launch {
             appPrefs.settings.map { it.overlaysOn && it.showRemoved }.distinctUntilChanged().collect { setMaskView(it) }
@@ -176,7 +184,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun loadSource(dir: File, version: Int, shots: Int) {
         val result = runCatching {
-            val src = BitmapIO.decode(File(dir, Project.SOURCE), StickerPipeline.PREVIEW_MAX)
+            val src = BitmapIO.decode(File(dir, Project.SOURCE), editorResolution())
             mutex.withLock {
                 pipeline?.close()
                 pipeline = StickerPipeline(src)
@@ -461,7 +469,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
      * @param square 1:1 image: the sticker is fitted centered into a transparent square and
      *   [width] is its side length (null = the longer side as rendered)
      */
-    fun export(width: Int? = null, square: Boolean = false) {
+    /** [fromEditor]: at the editor's resolution, rendered from what the editor has prepared. */
+    fun export(width: Int? = null, square: Boolean = false, fromEditor: Boolean = false) {
         val dir = projectDir ?: return
         if (_ui.value.exporting) return
         _ui.update { it.copy(exporting = true, exportProgress = 0f, exportStep = "Loading full-resolution image…", exportResult = null) }
@@ -499,7 +508,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 // the preview already has everything prepared at a resolution that is enough:
                 // render from it instead of redoing the cutout at a higher resolution
                 val previewEdge = max(_ui.value.imageW, _ui.value.imageH)
-                if (workEdge <= previewEdge) {
+                if (fromEditor || workEdge <= previewEdge) {
                     step(0.5f, "Rendering from the preview…")
                     out = mutex.withLock {
                         val p = pipeline ?: return@withLock null
@@ -585,6 +594,9 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val need = width * EXPORT_OVERSAMPLE / extent
         return need.toInt().coerceIn(MIN_EXPORT_EDGE, StickerPipeline.EXPORT_MAX)
     }
+
+    private fun editorResolution() =
+        appPrefs.settings.value.editorResolution.coerceIn(AppSettings.EDITOR_RESOLUTIONS.first(), StickerPipeline.EXPORT_MAX)
 
     private fun memInfo(): String {
         val r = Runtime.getRuntime()

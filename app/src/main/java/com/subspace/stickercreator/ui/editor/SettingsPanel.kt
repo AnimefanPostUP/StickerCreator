@@ -71,6 +71,24 @@ internal fun SettingsPanel(
     SectionDivider()
     when (prefs.settingsTab) {
         0 -> {
+            Text("Editor resolution (long edge, px)", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().height(32.dp)) {
+                AppSettings.EDITOR_RESOLUTIONS.forEachIndexed { i, r ->
+                    SegmentedButton(
+                        selected = prefs.editorResolution == r,
+                        onClick = { app.update { it.copy(editorResolution = r) } },
+                        shape = SegmentedButtonDefaults.itemShape(i, AppSettings.EDITOR_RESOLUTIONS.size), icon = {},
+                    ) { Text("$r", fontSize = 10.sp, maxLines = 1) }
+                }
+            }
+            Text(
+                "The size the editor works at (default ${AppSettings.DEFAULT_EDITOR_RESOLUTION}). Higher: sharper preview and " +
+                    "brushes, and small stickers export straight from it, but every edit is slower and needs more memory " +
+                    "(2× the size = 4× the pixels). Photos smaller than this stay at their size. Saving still uses up to " +
+                    "full resolution when the sticker needs it.",
+                fontSize = 11.sp, lineHeight = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            SectionDivider()
             Text("Background", fontSize = 12.sp, fontWeight = FontWeight.Medium)
             CompactToggle("Background on", prefs.backgroundOn) { v -> app.update { it.copy(backgroundOn = v) } }
             BackgroundGrid(
