@@ -92,8 +92,9 @@ internal fun SettingsPanel(
                 icon = Icons.Filled.Height, track = Tracks.Width,
             )
             Text(
-                "Height of this bottom panel in dp (the preview gets the rest). It never gets smaller " +
-                    "than ${AppSettings.MIN_PANEL_HEIGHT.toInt()} dp, so this tab's Reset button always stays reachable.",
+                "Height of the bottom panel below the tabs in dp (the preview gets the rest), " +
+                    "at least ${AppSettings.MIN_PANEL_HEIGHT.toInt()} dp. Settings (top bar) always open on top of it, " +
+                    "so Reset stays reachable.",
                 fontSize = 11.sp, lineHeight = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }

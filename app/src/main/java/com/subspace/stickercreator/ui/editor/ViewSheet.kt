@@ -51,6 +51,7 @@ import com.subspace.stickercreator.data.AppSettings
 import com.subspace.stickercreator.data.PreviewBackground
 import com.subspace.stickercreator.data.RemovedPattern
 import com.subspace.stickercreator.ui.common.ColorRequest
+import com.subspace.stickercreator.ui.common.HoverPanel
 import com.subspace.stickercreator.ui.common.ColorRow
 import com.subspace.stickercreator.ui.common.CompactSlider
 import com.subspace.stickercreator.ui.common.CompactToggle
@@ -83,89 +84,61 @@ internal fun ViewSheet(
     onColor: (ColorRequest) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val drag = remember { Animatable(0f) }
-    val scope = rememberCoroutineScope()
-    val closeDistance = with(LocalDensity.current) { 80.dp.toPx() }
-    AnimatedVisibility(
+    // keeps showing the last page while the panel slides out
+    val last = remember { arrayOf(ViewSheetTab.OVERLAYS) }
+    if (tab != null) last[0] = tab
+    val shown = last[0]
+    HoverPanel(
         visible = tab != null,
-        enter = slideInVertically { it },
-        exit = slideOutVertically { it },
+        onClose = onClose,
         modifier = modifier,
+        header = {
+            SingleChoiceSegmentedButtonRow(Modifier.weight(1f).height(34.dp)) {
+                ViewSheetTab.entries.forEachIndexed { i, t ->
+                    SegmentedButton(
+                        selected = shown == t, onClick = { onTab(t) },
+                        shape = SegmentedButtonDefaults.itemShape(i, ViewSheetTab.entries.size), icon = {},
+                    ) { Text(t.label, fontSize = 11.sp, maxLines = 1) }
+                }
+            }
+        },
     ) {
-        val shown = tab ?: ViewSheetTab.OVERLAYS
-        Surface(
-            shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            shadowElevation = 12.dp,
-            modifier = Modifier.fillMaxWidth()
-                .offset { IntOffset(0, drag.value.roundToInt()) }
-                .draggable(
-                    rememberDraggableState { d -> scope.launch { drag.snapTo((drag.value + d).coerceAtLeast(0f)) } },
-                    Orientation.Vertical,
-                    onDragStopped = {
-                        if (drag.value > closeDistance) { onClose(); drag.snapTo(0f) } else drag.animateTo(0f)
-                    },
-                ),
-        ) {
-            Column(Modifier.padding(horizontal = 12.dp).padding(bottom = 10.dp)) {
-                // drag handle
-                Box(Modifier.fillMaxWidth().padding(top = 6.dp), contentAlignment = Alignment.Center) {
-                    Box(Modifier.width(36.dp).height(4.dp).background(MaterialTheme.colorScheme.outline, RoundedCornerShape(2.dp)))
+        when (shown) {
+            ViewSheetTab.OVERLAYS -> {
+                CompactToggle("Overlays on", prefs.overlaysOn) { v -> app.update { it.copy(overlaysOn = v) } }
+                CompactToggle("Removed area (tinted)", prefs.showRemoved) { v ->
+                    app.update { it.copy(showRemoved = v, overlaysOn = it.overlaysOn || v) }
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    SingleChoiceSegmentedButtonRow(Modifier.weight(1f).height(34.dp)) {
-                        ViewSheetTab.entries.forEachIndexed { i, t ->
-                            SegmentedButton(
-                                selected = shown == t, onClick = { onTab(t) },
-                                shape = SegmentedButtonDefaults.itemShape(i, ViewSheetTab.entries.size), icon = {},
-                            ) { Text(t.label, fontSize = 11.sp, maxLines = 1) }
-                        }
-                    }
-                    IconButton(onClick = onClose) { Icon(Icons.Filled.Close, "Close") }
+                CompactToggle("Selection outline (dotted)", prefs.showOutline) { v ->
+                    app.update { it.copy(showOutline = v, overlaysOn = it.overlaysOn || v) }
                 }
-                Column(
-                    Modifier.fillMaxWidth().heightIn(max = 330.dp).verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    when (shown) {
-                        ViewSheetTab.OVERLAYS -> {
-                            CompactToggle("Overlays on", prefs.overlaysOn) { v -> app.update { it.copy(overlaysOn = v) } }
-                            CompactToggle("Removed area (tinted)", prefs.showRemoved) { v ->
-                                app.update { it.copy(showRemoved = v, overlaysOn = it.overlaysOn || v) }
-                            }
-                            CompactToggle("Selection outline (dotted)", prefs.showOutline) { v ->
-                                app.update { it.copy(showOutline = v, overlaysOn = it.overlaysOn || v) }
-                            }
-                            SectionDivider()
-                            RemovedStyleControls(prefs, app, onColor)
-                        }
-                        ViewSheetTab.COMPARE -> {
-                            CompactToggle("Compare before / after", compareOn, onChange = onCompareOn)
-                            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().height(34.dp)) {
-                                listOf("Split bar", "Side by side").forEachIndexed { i, l ->
-                                    SegmentedButton(
-                                        selected = prefs.compareSideBySide == (i == 1),
-                                        onClick = { app.update { it.copy(compareSideBySide = i == 1) }; onCompareOn(true) },
-                                        shape = SegmentedButtonDefaults.itemShape(i, 2), icon = {},
-                                    ) { Text(l, fontSize = 12.sp) }
-                                }
-                            }
-                            Text(
-                                "Split bar: drag the bar to compare. Side by side: both images next to each other " +
-                                    "(or stacked, whichever shows them larger); zoom and tools work in both.",
-                                fontSize = 11.sp, lineHeight = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        ViewSheetTab.BACKGROUND -> {
-                            CompactToggle("Background on", prefs.backgroundOn) { v -> app.update { it.copy(backgroundOn = v) } }
-                            BackgroundGrid(
-                                prefs.background, Color(prefs.customBackgroundArgb),
-                                { b -> app.update { it.copy(background = b, backgroundOn = true) } },
-                                { onColor(customBackgroundRequest(prefs, app)) },
-                            )
-                        }
+                SectionDivider()
+                RemovedStyleControls(prefs, app, onColor)
+            }
+            ViewSheetTab.COMPARE -> {
+                CompactToggle("Compare before / after", compareOn, onChange = onCompareOn)
+                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().height(34.dp)) {
+                    listOf("Split bar", "Side by side").forEachIndexed { i, l ->
+                        SegmentedButton(
+                            selected = prefs.compareSideBySide == (i == 1),
+                            onClick = { app.update { it.copy(compareSideBySide = i == 1) }; onCompareOn(true) },
+                            shape = SegmentedButtonDefaults.itemShape(i, 2), icon = {},
+                        ) { Text(l, fontSize = 12.sp) }
                     }
                 }
+                Text(
+                    "Split bar: drag the bar to compare. Side by side: both images next to each other " +
+                        "(or stacked, whichever shows them larger); zoom and tools work in both.",
+                    fontSize = 11.sp, lineHeight = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            ViewSheetTab.BACKGROUND -> {
+                CompactToggle("Background on", prefs.backgroundOn) { v -> app.update { it.copy(backgroundOn = v) } }
+                BackgroundGrid(
+                    prefs.background, Color(prefs.customBackgroundArgb),
+                    { b -> app.update { it.copy(background = b, backgroundOn = true) } },
+                    { onColor(customBackgroundRequest(prefs, app)) },
+                )
             }
         }
     }

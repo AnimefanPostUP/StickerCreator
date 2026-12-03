@@ -124,7 +124,7 @@ class MaskComposer : AutoCloseable {
                         BrushKind.PAINT -> stroke
                         BrushKind.ELEMENT -> ctx.elements(stroke).also { stroke.release() }
                         BrushKind.PAPER -> ctx.whiteSpace(stroke).also { stroke.release() }
-                        BrushKind.REFINE -> ctx.refine(stroke).also { stroke.release() }
+                        BrushKind.REFINE -> (if (op.lines) ctx.refineLines(stroke) else ctx.refine(stroke)).also { stroke.release() }
                         BrushKind.CLEANUP -> stroke
                     }
                 }

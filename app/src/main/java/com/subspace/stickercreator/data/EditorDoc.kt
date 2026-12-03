@@ -65,6 +65,8 @@ data class SelectionOp(
     val tolerance: Float? = null,
     /** This step's own outline gap closing (0..1); null = the Cutout tab's value. */
     val gapClose: Float? = null,
+    /** Refine brush optimized for lines: masks the line under it and repairs its edge. */
+    val lines: Boolean = false,
     /** Outline cleanup: areas painted here are kept even if the cleanup would remove them. */
     val protect: List<BrushStroke> = emptyList(),
 ) {

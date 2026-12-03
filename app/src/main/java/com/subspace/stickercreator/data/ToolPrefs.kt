@@ -12,6 +12,8 @@ data class ToolSnapshot(
     val brush: BrushKind = BrushKind.PAINT,
     val radius: Float = 0.015f,
     val smart: Boolean = true,
+    /** Refine brush: optimized for lines. */
+    val refineLines: Boolean = false,
     /** Remembered sensitivity ("is it paper?" tolerance) per tool key ([SelectionOp.toolKey]). */
     val tolerance: Map<String, Float> = emptyMap(),
     /** Remembered outline gap closing per tool key. */

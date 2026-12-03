@@ -164,6 +164,26 @@ object Segmentation {
         }
 
         /**
+         * Refine brush optimized for lines: the ink under [stroke] with a repaired, clean edge.
+         * The contour is re-detected on a smoothed copy of the ink (no jaggies or 1 px noise),
+         * small breaks along the line are closed and leftover crumbs dropped.
+         */
+        fun refineLines(stroke: Mat): Mat {
+            val short = min(w, h)
+            val soft = Mat()
+            Imgproc.GaussianBlur(rawInk, soft, Size(0.0, 0.0), max(0.8, short * 0.0012))
+            val line = Mat()
+            // slightly below half: hairline breaks and thin spots fill in, the edge gets smooth
+            Imgproc.threshold(soft, line, 110.0, 255.0, Imgproc.THRESH_BINARY)
+            soft.release()
+            val repaired = closeByDistance(line, max(1.5f, short * 0.003f))
+            line.release()
+            Core.bitwise_and(repaired, stroke, repaired)
+            removeComponents(repaired, minArea = max(4, (short.toLong() * short * 1e-5).roundToInt()), keepLarge = true)
+            return repaired
+        }
+
+        /**
          * Aggressive cleanup for drawings with black outlines around the colors:
          *  1. keep only what the (gap-bridged) dark outlines enclose -> color splats and paper
          *     outside the outline disappear;

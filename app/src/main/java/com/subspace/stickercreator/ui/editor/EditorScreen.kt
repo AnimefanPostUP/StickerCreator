@@ -114,6 +114,8 @@ import com.subspace.stickercreator.ui.common.AppIcons
 import com.subspace.stickercreator.ui.common.ColorPickerPanel
 import com.subspace.stickercreator.ui.common.ColorRequest
 import com.subspace.stickercreator.ui.common.ColorRow
+import com.subspace.stickercreator.ui.common.HoverPanel
+import androidx.compose.ui.text.font.FontWeight
 import com.subspace.stickercreator.ui.common.CompactSlider
 import com.subspace.stickercreator.ui.common.CompactToggle
 import com.subspace.stickercreator.ui.common.LocalDoubleTapReset
@@ -138,7 +140,6 @@ private enum class EditorTab(val label: String, val icon: ImageVector, val group
     INK("Ink", Icons.Filled.Draw),
     BORDER("Border", AppIcons.BorderBlob, Fx.BORDER),
     PRESETS("Presets", Icons.Filled.Bookmarks),
-    SETTINGS("Settings", Icons.Filled.Settings),
 }
 
 private val BORDER_COLORS = listOf(Color.White, Color.Black, Color(0xFFFFF3C4), Color(0xFFFFD1DC), Color(0xFFCDEBFF))
@@ -184,6 +185,7 @@ fun EditorScreen(
     val zoom = remember { ZoomState() }
     var compareOn by remember { mutableStateOf(false) }
     var viewSheet by remember { mutableStateOf<ViewSheetTab?>(null) }
+    var settingsOpen by remember { mutableStateOf(false) }
     val s = ui.doc.settings
     val fx = FxToggles(s, vm)
 
@@ -217,10 +219,11 @@ fun EditorScreen(
     LaunchedEffect(tab, presets, ui.doc.ops, ui.doc.inkOps, ui.original) {
         if (tab == EditorTab.PRESETS) vm.requestThumbnails(presets)
     }
-    BackHandler(enabled = cleanup || eyedrop != null || viewSheet != null || colorReq != null) {
+    BackHandler(enabled = cleanup || eyedrop != null || viewSheet != null || colorReq != null || settingsOpen) {
         when {
             eyedrop != null -> eyedrop = null
             colorReq != null -> cancelColor()
+            settingsOpen -> settingsOpen = false
             viewSheet != null -> viewSheet = null
             else -> vm.cancelCleanup()
         }
@@ -249,7 +252,7 @@ fun EditorScreen(
             CenterAlignedTopAppBar(
                 // undo / redo in the middle, away from back and save
                 title = {
-                    Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         IconButton(onClick = vm::undo, enabled = ui.canUndo && !cleanup) { Icon(Icons.AutoMirrored.Filled.Undo, "Undo") }
                         IconButton(onClick = vm::redo, enabled = ui.canRedo && !cleanup) { Icon(Icons.AutoMirrored.Filled.Redo, "Redo") }
                     }
@@ -268,6 +271,9 @@ fun EditorScreen(
                             }
                             ctx.startActivity(Intent.createChooser(send, "Share sticker"))
                         }) { Icon(Icons.Filled.Share, "Share") }
+                    }
+                    IconButton(onClick = { settingsOpen = !settingsOpen; viewSheet = null }) {
+                        Icon(Icons.Filled.Settings, "Settings")
                     }
                     if (ui.exporting) {
                         CircularProgressIndicator(Modifier.size(24.dp).padding(end = 4.dp))
@@ -341,7 +347,7 @@ fun EditorScreen(
                         compareOn = compareOn, sideBySide = prefs.compareSideBySide, onCompare = { compareOn = it },
                         backgroundOn = prefs.backgroundOn,
                         onBackground = { v -> vm.appPrefs.update { it.copy(backgroundOn = v) } },
-                        onHold = { viewSheet = it },
+                        onHold = { viewSheet = it; settingsOpen = false },
                         modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
                     )
                 }
@@ -521,7 +527,6 @@ fun EditorScreen(
                         background = prefs.background,
                         customBackground = Color(prefs.customBackgroundArgb),
                     )
-                    EditorTab.SETTINGS -> SettingsPanel(prefs, vm.appPrefs, presets, onColor = ::openColor)
                 }
             }
         }
@@ -535,6 +540,14 @@ fun EditorScreen(
             onColor = ::openColor,
             modifier = Modifier.align(Alignment.BottomCenter),
         )
+        // settings (top bar), hovering over the bottom like the view settings
+        HoverPanel(
+            visible = settingsOpen,
+            onClose = { settingsOpen = false },
+            modifier = Modifier.align(Alignment.BottomCenter),
+            maxContentHeight = 420.dp,
+            header = { Text("Settings", fontSize = 16.sp, fontWeight = FontWeight.Medium) },
+        ) { SettingsPanel(prefs, vm.appPrefs, presets, onColor = ::openColor) }
         // color picker hovering over the bottom; the preview above stays visible and live
         colorReq?.let { r ->
             ColorPickerPanel(
