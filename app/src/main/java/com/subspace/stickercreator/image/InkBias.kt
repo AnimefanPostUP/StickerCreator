@@ -1,11 +1,13 @@
 package com.subspace.stickercreator.image
 
+import com.subspace.stickercreator.data.BrushKind
 import com.subspace.stickercreator.data.InkMode
 import com.subspace.stickercreator.data.InkOp
 import com.subspace.stickercreator.data.SelectTool
 import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
+import org.opencv.core.Point
 import org.opencv.core.Scalar
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
@@ -41,12 +43,18 @@ class InkBiasComposer : AutoCloseable {
 
     private fun apply(ctx: Segmentation.Context, cur: Mat?, op: InkOp): Mat {
         val short = min(ctx.w, ctx.h)
-        val region = MaskComposer.region(ctx, op.shape)
+        // Refine brush: exactly the pixels under the brush, hard edged (softness not used);
+        // optimized for lines: only the repaired line under the brush
+        val refine = op.shape.tool == SelectTool.BRUSH && op.shape.brush == BrushKind.REFINE
+        val region = if (refine && !op.shape.lines) {
+            val pts = op.shape.points.chunked(2).filter { it.size == 2 }.map { Point(it[0] * ctx.w.toDouble(), it[1] * ctx.h.toDouble()) }
+            MaskComposer.strokeMask(ctx.w, ctx.h, pts, max(1.0, op.shape.radius * short.toDouble()))
+        } else MaskComposer.region(ctx, op.shape)
         val f = Mat()
         region.convertTo(f, CvType.CV_32F, 1.0 / 255.0)
         region.release()
         // soft edges: a brush feathers relative to its size, shapes relative to the image
-        val feather = op.softness * if (op.shape.tool == SelectTool.BRUSH) op.shape.radius * short * 0.7f else short * 0.02f
+        val feather = if (refine) (if (op.shape.lines) 0.7f else 0f) else op.softness * if (op.shape.tool == SelectTool.BRUSH) op.shape.radius * short * 0.7f else short * 0.02f
         if (feather > 0.3f) Imgproc.GaussianBlur(f, f, Size(0.0, 0.0), feather.toDouble())
         val out = cur?.clone() ?: Mat.zeros(ctx.h, ctx.w, CvType.CV_32F)
         when (op.mode) {

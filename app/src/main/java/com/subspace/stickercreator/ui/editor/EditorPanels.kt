@@ -83,6 +83,8 @@ internal class ToolState(tool: SelectTool = SelectTool.LASSO, radius: Float = 0.
     var brush by mutableStateOf(BrushKind.PAINT)
     var radius by mutableFloatStateOf(radius)
     var smart by mutableStateOf(true)
+    /** Refine brush: optimized for lines (mask the line, repair its edge). */
+    var lines by mutableStateOf(false)
     /** Remembered sensitivity / gap closing per tool key ([SelectionOp.toolKey]). */
     val tolerance = mutableStateMapOf<String, Float>()
     val gap = mutableStateMapOf<String, Float>()
@@ -107,17 +109,18 @@ internal class ToolState(tool: SelectTool = SelectTool.LASSO, radius: Float = 0.
             tool = tool, mode = mode,
             points = points.flatMap { listOf(it.x, it.y) },
             smart = smart, brush = brush, radius = radius,
+            lines = tool == SelectTool.BRUSH && brush == BrushKind.REFINE && lines,
             tolerance = tolerance[k], gapClose = gap[k],
         )
     }
 
     fun load(s: ToolSnapshot) {
-        tool = s.tool; mode = s.mode; brush = s.brush; radius = s.radius; smart = s.smart
+        tool = s.tool; mode = s.mode; brush = s.brush; radius = s.radius; smart = s.smart; lines = s.refineLines
         tolerance.clear(); tolerance.putAll(s.tolerance)
         gap.clear(); gap.putAll(s.gap)
     }
 
-    fun snapshot() = ToolSnapshot(tool, mode, brush, radius, smart, tolerance.toMap(), gap.toMap())
+    fun snapshot() = ToolSnapshot(tool, mode, brush, radius, smart, lines, tolerance.toMap(), gap.toMap())
 }
 
 /** Ink tab: local sensitivity painting (same shape tools as the selection). */
@@ -172,10 +175,16 @@ internal fun InkPaintPanel(ui: EditorViewModel.Ui, ink: InkPaintState, vm: Edito
     when (tools.tool) {
         SelectTool.BRUSH -> {
             Row(Modifier.fillMaxWidth()) {
-                for (k in listOf(BrushKind.PAINT, BrushKind.ELEMENT)) {
-                    ToolButton(k.icon, if (k == BrushKind.ELEMENT) "Lines" else "Soft", tools.brush == k) { tools.brush = k }
+                for (k in listOf(BrushKind.PAINT, BrushKind.ELEMENT, BrushKind.REFINE)) {
+                    val label = when (k) {
+                        BrushKind.ELEMENT -> "Lines"
+                        BrushKind.REFINE -> "Refine"
+                        else -> "Soft"
+                    }
+                    ToolButton(k.icon, label, tools.brush == k) { tools.brush = k }
                 }
             }
+            if (tools.brush == BrushKind.REFINE) RefineLinesToggle(tools)
             CompactSlider(
                 "Brush size", tools.radius * 100f, 0.3f..10f, 3f,
                 { tools.radius = it / 100f; brushPreview.show(tools.radius) }, {}, "%.1f",
@@ -199,7 +208,12 @@ internal fun InkPaintPanel(ui: EditorViewModel.Ui, ink: InkPaintState, vm: Edito
             InkMode.RESET -> "Reset: back to the normal ink threshold where you paint."
         } + when (tools.tool) {
             SelectTool.AUTO -> " Tap a drawing to affect it whole."
-            SelectTool.BRUSH -> if (tools.brush == BrushKind.ELEMENT) " Lines: whole strokes touched by the brush." else " Soft brush; two fingers pan and zoom."
+            SelectTool.BRUSH -> when (tools.brush) {
+                BrushKind.ELEMENT -> " Lines: whole strokes touched by the brush."
+                BrushKind.REFINE -> if (tools.lines) " Refine (lines): only the line under the brush, its edge repaired (breaks closed, smooth contour) – Stronger fixes faint / broken lines, Weaker removes them."
+                else " Refine: exactly under the brush, hard edge (softness not used) – for fine corrections; zoom in with two fingers."
+                else -> " Soft brush; two fingers pan and zoom."
+            }
             else -> ""
         },
         fontSize = 10.sp, lineHeight = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -243,6 +257,7 @@ internal fun SelectPanel(ui: EditorViewModel.Ui, tools: ToolState, vm: EditorVie
             Row(Modifier.fillMaxWidth()) {
                 BrushKind.entries.forEach { k -> ToolButton(k.icon, k.label, tools.brush == k) { tools.brush = k } }
             }
+            if (tools.brush == BrushKind.REFINE) RefineLinesToggle(tools)
             CompactSlider(
                 "Brush size", tools.radius * 100f, 0.3f..8f, 1.5f,
                 { tools.radius = it / 100f; brushPreview.show(tools.radius) }, {}, "%.1f",
@@ -267,7 +282,8 @@ internal fun SelectPanel(ui: EditorViewModel.Ui, tools: ToolState, vm: EditorVie
                 BrushKind.PAINT -> "Paint the selection directly."
                 BrushKind.ELEMENT -> "Brush over lines, dots or strokes to add/remove them whole."
                 BrushKind.PAPER -> "Brush over white areas: enclosed paper is toggled whole, ink stays untouched."
-                BrushKind.REFINE -> "Fine-tune edges: only paper under the brush changes, pixel by pixel; reaches narrow corners."
+                BrushKind.REFINE -> if (tools.lines) "Lines: masks the line under the brush and repairs its edge (smooth contour, small breaks closed, crumbs dropped). Add = take the line in, Remove = cut it out."
+                else "Fine-tune edges: only paper under the brush changes, pixel by pixel; reaches narrow corners."
                 BrushKind.CLEANUP -> "Brush along the outline: color splats and paper gaps outside the black outline are removed there. Only removes; mode is ignored."
             }
         },
@@ -295,6 +311,12 @@ internal fun SelectPanel(ui: EditorViewModel.Ui, tools: ToolState, vm: EditorVie
 }
 
 internal const val CLEANUP_KEY = "cleanup"
+
+/** Refine brush option: optimize for lines. */
+@Composable
+private fun RefineLinesToggle(tools: ToolState) {
+    CompactToggle("Optimize for lines (mask + repair the edge)", tools.lines) { tools.lines = it }
+}
 
 /**
  * Sensitivity of the current tool (remembered per tool in the project and used by its next
