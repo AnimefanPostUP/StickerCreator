@@ -456,18 +456,42 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             fun ms() = (System.nanoTime() - t0) / 1_000_000
             fun step(p: Float, s: String) = _ui.update { it.copy(exportProgress = p, exportStep = s) }
             var size = 0 to 0
+            var reduced = false
+            // the preset thumbnails are not needed meanwhile: free their pipeline (rebuilt later)
+            thumbJob?.cancel()
+            thumbMutex.withLock {
+                thumbPipeline?.close()
+                thumbPipeline = null
+                thumbKey = null
+            }
             val result = runCatching {
                 Log.i(EXPORT_TAG, "export ${dir.name}, width=$width, square=$square, ops=${doc.ops.size}, ink ops=${doc.inkOps.size}")
-                val full = BitmapIO.decode(File(dir, Project.SOURCE), StickerPipeline.EXPORT_MAX)
-                Log.i(EXPORT_TAG, "source ${full.width}x${full.height} (${ms()} ms)")
-                step(0.1f, "Cutting out and applying edits (${full.width} × ${full.height})…")
-                val out = StickerPipeline(full).use { p ->
-                    val eff = doc.effective()
-                    val layers = p.prepare(eff)
-                    Log.i(EXPORT_TAG, "layers prepared (${ms()} ms)")
-                    step(0.75f, "Rendering…")
-                    GpuRenderer().use { it.render(layers, eff.settings) }
+                fun renderAt(maxEdge: Int): Bitmap {
+                    val full = BitmapIO.decode(File(dir, Project.SOURCE), maxEdge)
+                    Log.i(EXPORT_TAG, "source ${full.width}x${full.height} (${ms()} ms), " + memInfo())
+                    step(0.1f, "Cutting out and applying edits (${full.width} × ${full.height})…")
+                    return StickerPipeline(full).use { p ->
+                        val eff = doc.effective()
+                        val layers = p.prepare(eff)
+                        Log.i(EXPORT_TAG, "layers prepared (${ms()} ms), " + memInfo())
+                        step(0.75f, "Rendering…")
+                        GpuRenderer().use { it.render(layers, eff.settings) }
+                    }
                 }
+                // out of memory: try again smaller rather than failing
+                var out: Bitmap? = null
+                for (edge in EXPORT_SIZES) {
+                    try {
+                        out = renderAt(edge)
+                        break
+                    } catch (e: OutOfMemoryError) {
+                        Log.w(EXPORT_TAG, "out of memory at $edge px (${memInfo()}), retrying smaller", e)
+                        if (edge == EXPORT_SIZES.last()) throw e
+                        reduced = true
+                        System.gc()
+                    }
+                }
+                out!!
                 Log.i(EXPORT_TAG, "rendered ${out.width}x${out.height} (${ms()} ms)")
                 step(0.85f, "Trimming and scaling…")
                 val trimmed = trimTransparent(out, padding = 8)
@@ -483,7 +507,10 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 val suffix = if (square) "_${sized.width}sq" else width?.let { "_$it" } ?: ""
                 BitmapIO.exportPngToGallery(getApplication(), sized, "sticker_$stamp$suffix")
             }
-            result.onSuccess { Log.i(EXPORT_TAG, "saved $it (${ms()} ms)") }
+            result.onSuccess {
+                Log.i(EXPORT_TAG, "saved $it (${ms()} ms)")
+                if (reduced) _ui.update { u -> u.copy(message = "Not enough memory for full resolution: saved at a lower resolution") }
+            }
                 .onFailure { Log.e(EXPORT_TAG, "export failed after ${ms()} ms", it) }
             _ui.update {
                 it.copy(
@@ -497,6 +524,12 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
         }
+    }
+
+    private fun memInfo(): String {
+        val r = Runtime.getRuntime()
+        val used = (r.totalMemory() - r.freeMemory()) / 1_048_576
+        return "heap ${used}/${r.maxMemory() / 1_048_576} MB"
     }
 
     /** Fits [bmp] (aspect kept) centered into a transparent [side] × [side] square. */
@@ -554,6 +587,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         private const val EXPORT_TAG = "Export"
+        /** Export resolutions (long edge) tried in order when memory runs out. */
+        private val EXPORT_SIZES = listOf(StickerPipeline.EXPORT_MAX, 3072, 2048)
         private const val MAX_HISTORY = 100
         private const val THUMB_MAX = 220
     }

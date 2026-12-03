@@ -58,27 +58,21 @@ object EdgeFix {
         val vis = Mat()
         Imgproc.threshold(mask, vis, 0.0, 255.0, Imgproc.THRESH_BINARY)
         Imgproc.dilate(vis, vis, Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0)))
-        val visible = ByteArray(n).also { vis.get(0, 0, it) }
-        vis.release()
-        val local = bias?.let { FloatArray(n).also { a -> it.get(0, 0, a) } }
 
+        // processed row by row (no image-sized Java arrays: export runs at full resolution)
         val out = img.clone()
-        val px = ByteArray(n * 3).also { out.get(0, 0, it) }
-        side(px, w, h, outside, s.edgeOuter, short, visible, local)
-        if (Core.countNonZero(holes) > 0) side(px, w, h, holes, s.edgeInnerStyle, short, visible, local)
-        outside.release(); holes.release()
-        out.put(0, 0, px)
+        side(out, outside, s.edgeOuter, short, vis, bias)
+        if (Core.countNonZero(holes) > 0) side(out, holes, s.edgeInnerStyle, short, vis, bias)
+        outside.release(); holes.release(); vis.release()
         return out
     }
 
     /** Applies [style] to the band along [zero] (the transparent area of this side). */
-    private fun side(
-        px: ByteArray, w: Int, h: Int, zero: Mat, style: EdgeStyle, short: Int,
-        visible: ByteArray, local: FloatArray?,
-    ) {
+    private fun side(img: Mat, zero: Mat, style: EdgeStyle, short: Int, visible: Mat, bias: Mat?) {
         val colorOn = style.color != EdgeColor.NONE && style.strength > 0f
         if (!colorOn && style.soften <= 0f) return
-        val n = w * h
+        val w = img.cols()
+        val h = img.rows()
         val widthPx = 0.5f + style.width * short * 0.006f
         // distance to the transparent area, 1/8 px steps (saturates far inside: not needed)
         val notZero = Mat()
@@ -89,16 +83,15 @@ object EdgeFix {
         val d8 = Mat()
         dist.convertTo(d8, CvType.CV_8UC1, 8.0)
         dist.release()
-        val d = ByteArray(n).also { d8.get(0, 0, it) }
-        d8.release()
 
-        val blurred = if (style.soften > 0f) {
-            val cur = Mat(h, w, CvType.CV_8UC3).apply { put(0, 0, px) }
-            val b = Mat()
-            Imgproc.GaussianBlur(cur, b, Size(0.0, 0.0), max(0.7, widthPx * 0.7).toDouble())
-            cur.release()
-            ByteArray(n * 3).also { b.get(0, 0, it); b.release() }
+        val blurredMat = if (style.soften > 0f) {
+            Mat().also { Imgproc.GaussianBlur(img, it, Size(0.0, 0.0), max(0.7, widthPx * 0.7).toDouble()) }
         } else null
+        val px = ByteArray(w * 3)
+        val blurred = if (blurredMat != null) ByteArray(w * 3) else null
+        val visRow = ByteArray(w)
+        val d = ByteArray(w)
+        val local = if (bias != null) FloatArray(w) else null
 
         val tr: Float; val tg: Float; val tb: Float
         when (style.color) {
@@ -111,8 +104,17 @@ object EdgeFix {
             else -> { tr = 0f; tg = 0f; tb = 0f }
         }
         val maxD = ((widthPx * 2 + 1) * 8).coerceAtMost(254f) // band can be at most twice as wide (stronger)
-        for (i in 0 until n) {
-            if (visible[i].toInt() == 0) continue
+        for (y in 0 until h) {
+          d8.get(y, 0, d)
+          visible.get(y, 0, visRow)
+          var any = false
+          for (x in 0 until w) if (visRow[x].toInt() != 0 && (d[x].toInt() and 0xFF) <= maxD) { any = true; break }
+          if (!any) continue
+          img.get(y, 0, px)
+          blurredMat?.get(y, 0, blurred)
+          if (local != null) bias!!.get(y, 0, local)
+          for (i in 0 until w) {
+            if (visRow[i].toInt() == 0) continue
             val di = d[i].toInt() and 0xFF
             if (di > maxD) continue
             // painted strength: stronger widens the band, weaker narrows / fades it
@@ -146,7 +148,11 @@ object EdgeFix {
             px[o] = r.toInt().coerceIn(0, 255).toByte()
             px[o + 1] = g.toInt().coerceIn(0, 255).toByte()
             px[o + 2] = b.toInt().coerceIn(0, 255).toByte()
+          }
+          img.put(y, 0, px)
         }
+        d8.release()
+        blurredMat?.release()
     }
 
     private fun smooth(e0: Float, e1: Float, x: Float): Float {

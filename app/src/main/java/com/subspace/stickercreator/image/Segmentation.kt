@@ -35,6 +35,68 @@ object Segmentation {
     )
 
     /** Analysis of one flattened image for one set of [Params]. All returned masks are binary 8UC1. */
+    /**
+     * Component labels (CV_32S, native memory) and how many there are (label 0 = background).
+     * Read row by row, so no image-sized Java arrays are needed.
+     */
+    private class Labels(val mat: Mat, val count: Int) {
+        private val w = mat.cols()
+        private val h = mat.rows()
+
+        fun at(x: Int, y: Int): Int = IntArray(1).also { mat.get(y, x, it) }[0]
+
+        /** Which labels have a pixel where [m] (8UC1) is set (label 0 never). */
+        fun touching(m: Mat): BooleanArray {
+            val hit = BooleanArray(count)
+            val li = IntArray(w)
+            val mb = ByteArray(w)
+            for (y in 0 until h) {
+                m.get(y, 0, mb)
+                var any = false
+                for (x in 0 until w) if (mb[x].toInt() != 0) { any = true; break }
+                if (!any) continue
+                mat.get(y, 0, li)
+                for (x in 0 until w) if (mb[x].toInt() != 0) hit[li[x]] = true
+            }
+            hit[0] = false
+            return hit
+        }
+
+        /** Per label: how many of its pixels are set in [m]. */
+        fun countIn(m: Mat): IntArray {
+            val c = IntArray(count)
+            val li = IntArray(w)
+            val mb = ByteArray(w)
+            for (y in 0 until h) {
+                m.get(y, 0, mb)
+                mat.get(y, 0, li)
+                for (x in 0 until w) if (mb[x].toInt() != 0) c[li[x]]++
+            }
+            return c
+        }
+
+        /** 255 where the label (not 0) is kept. */
+        inline fun maskOf(keep: (Int) -> Boolean): Mat {
+            val out = Mat(h, w, CvType.CV_8UC1)
+            val li = IntArray(w)
+            val ob = ByteArray(w)
+            for (y in 0 until h) {
+                mat.get(y, 0, li)
+                for (x in 0 until w) { val l = li[x]; ob[x] = if (l != 0 && keep(l)) -1 else 0 }
+                out.put(y, 0, ob)
+            }
+            return out
+        }
+
+        fun release() = mat.release()
+    }
+
+    private fun labelsOf(mask: Mat, connectivity: Int): Labels {
+        val lab = Mat()
+        val count = Imgproc.connectedComponents(mask, lab, connectivity, CvType.CV_32S)
+        return Labels(lab, count)
+    }
+
     /** Result of the line refine brush: the cleaned line and the specks next to it (8UC1). */
     class LineRepair(val line: Mat, val specks: Mat) : AutoCloseable {
         override fun close() { line.release(); specks.release() }
@@ -104,9 +166,11 @@ object Segmentation {
         private val paper: Mat = Mat().also { Core.bitwise_not(ink, it) }
 
         private var autoMask: Mat? = null
-        private var autoLabels: IntArray? = null
-        private var inkLabels: IntArray? = null
-        private var paperLabels: IntArray? = null
+        // component labels: native (OpenCV) memory, read row by row; full-size Java arrays
+        // would fill the Java heap at export resolution
+        private var autoLabels: Labels? = null
+        private var inkLabels: Labels? = null
+        private var paperLabels: Labels? = null
         private var paperEnclosed: BooleanArray? = null
 
         /** Whole-image automatic cutout. Owned by the context: do not release. */
@@ -165,47 +229,47 @@ object Segmentation {
             val labels = autoLabels ?: labelsOf(auto, 8).also { autoLabels = it }
             val cx = x.roundToInt().coerceIn(0, w - 1)
             val cy = y.roundToInt().coerceIn(0, h - 1)
-            var best = labels[cy * w + cx]
+            var best = labels.at(cx, cy)
             if (best == 0) {
                 var bestD = Long.MAX_VALUE
+                val xa = max(0, cx - searchRadius)
+                val xb = min(w - 1, cx + searchRadius)
+                val row = IntArray(xb - xa + 1)
                 for (yy in max(0, cy - searchRadius)..min(h - 1, cy + searchRadius)) {
-                    for (xx in max(0, cx - searchRadius)..min(w - 1, cx + searchRadius)) {
-                        val l = labels[yy * w + xx]
+                    labels.mat.get(yy, xa, row)
+                    for (xx in xa..xb) {
+                        val l = row[xx - xa]
                         if (l == 0) continue
                         val d = (xx - cx).toLong() * (xx - cx) + (yy - cy).toLong() * (yy - cy)
                         if (d < bestD) { bestD = d; best = l }
                     }
                 }
             }
-            if (best != 0) return maskOf(labels) { it == best }
+            if (best != 0) return labels.maskOf { it == best }
             val (pl, enclosed) = paperAnalysis()
-            val l = pl[cy * w + cx]
-            if (l != 0 && enclosed[l]) return maskOf(pl) { it == l }
+            val l = pl.at(cx, cy)
+            if (l != 0 && enclosed[l]) return pl.maskOf { it == l }
             return Mat.zeros(h, w, CvType.CV_8UC1)
         }
 
         /** Whole ink elements (connected strokes) touched by [stroke]. */
         fun elements(stroke: Mat): Mat {
             val labels = inkLabels ?: labelsOf(ink, 8).also { inkLabels = it }
-            val s = bytesOf(stroke)
-            val keep = BooleanArray(labels.max() + 1)
-            for (i in 0 until n) if (s[i].toInt() != 0) keep[labels[i]] = true
-            keep[0] = false
-            return maskOf(labels) { keep[it] }
+            val keep = labels.touching(stroke)
+            return labels.maskOf { keep[it] }
         }
 
         /** Paper only: enclosed white areas touched by [stroke] plus paper pixels under it. */
         fun whiteSpace(stroke: Mat): Mat {
             val (pl, enclosed) = paperAnalysis()
-            val s = bytesOf(stroke)
-            val keep = BooleanArray(enclosed.size)
-            for (i in 0 until n) if (s[i].toInt() != 0 && pl[i] != 0 && enclosed[pl[i]]) keep[pl[i]] = true
-            val out = ByteArray(n)
-            for (i in 0 until n) {
-                val l = pl[i]
-                if (l != 0 && (keep[l] || s[i].toInt() != 0)) out[i] = -1
-            }
-            return Mat(h, w, CvType.CV_8UC1).apply { put(0, 0, out) }
+            val touched = pl.touching(stroke)
+            // enclosed paper areas touched, plus paper pixels under the brush
+            val out = pl.maskOf { touched[it] && enclosed[it] }
+            val under = Mat()
+            Core.bitwise_and(paper, stroke, under)
+            Core.bitwise_or(out, under, out)
+            under.release()
+            return out
         }
 
         /**
@@ -404,19 +468,17 @@ object Segmentation {
             val labels = Mat(); val stats = Mat(); val cent = Mat()
             val count = Imgproc.connectedComponentsWithStats(res, labels, stats, cent, 8, CvType.CV_32S)
             if (count > 1) {
-                val lab = IntArray(n); labels.get(0, 0, lab)
-                val dk = ByteArray(n); protect.get(0, 0, dk)
-                val darkCount = IntArray(count)
-                for (i in 0 until n) if (dk[i].toInt() != 0) darkCount[lab[i]]++
+                val lab = Labels(labels, count)
+                val darkCount = lab.countIn(protect)
                 val minArea = max(8, (n * 0.002f).roundToInt())
                 val remove = BooleanArray(count) { i ->
                     val area = stats.get(i, Imgproc.CC_STAT_AREA)[0].toInt()
                     i > 0 && area < minArea && darkCount[i] < area / 2
                 }
                 if (remove.any { it }) {
-                    val px = ByteArray(n); res.get(0, 0, px)
-                    for (i in 0 until n) if (remove[lab[i]]) px[i] = 0
-                    res.put(0, 0, px)
+                    val gone = lab.maskOf { remove[it] }
+                    Core.subtract(res, gone, res)
+                    gone.release()
                 }
             }
             listOf(labels, stats, cent, dark, protect).forEach { it.release() }
@@ -506,14 +568,11 @@ object Segmentation {
             val both = Mat(); Core.bitwise_or(seed, through, both)
             val labels = labelsOf(both, 4)
             both.release()
-            val sd = bytesOf(seed)
-            val hit = BooleanArray(labels.max() + 1)
-            for (i in 0 until n) if (sd[i].toInt() != 0) hit[labels[i]] = true
-            hit[0] = false
-            val th = bytesOf(through)
-            val out = ByteArray(n)
-            for (i in 0 until n) if (th[i].toInt() != 0 && hit[labels[i]]) out[i] = -1
-            return Mat(h, w, CvType.CV_8UC1).apply { put(0, 0, out) }
+            val hit = labels.touching(seed)
+            val out = labels.maskOf { hit[it] }
+            labels.release()
+            Core.bitwise_and(out, through, out)
+            return out
         }
 
         /** 255 where [m] is 255 and 4-connected to the image border. */
@@ -542,37 +601,24 @@ object Segmentation {
             return m
         }
 
-        private fun paperAnalysis(): Pair<IntArray, BooleanArray> {
+        private fun paperAnalysis(): Pair<Labels, BooleanArray> {
             val pl = paperLabels ?: labelsOf(paper, 4).also { paperLabels = it }
             val enc = paperEnclosed ?: run {
-                val e = BooleanArray(pl.max() + 1) { true }
+                // areas touching the image border are not enclosed
+                val e = BooleanArray(pl.count) { true }
                 e[0] = false
-                for (x in 0 until w) { e[pl[x]] = false; e[pl[(h - 1) * w + x]] = false }
-                for (y in 0 until h) { e[pl[y * w]] = false; e[pl[y * w + w - 1]] = false }
+                val row = IntArray(w)
+                pl.mat.get(0, 0, row); for (l in row) e[l] = false
+                pl.mat.get(h - 1, 0, row); for (l in row) e[l] = false
+                for (y in 0 until h) { e[pl.at(0, y)] = false; e[pl.at(w - 1, y)] = false }
                 e
             }.also { paperEnclosed = it }
             return pl to enc
         }
 
-        private fun labelsOf(mask: Mat, connectivity: Int): IntArray {
-            val lab = Mat()
-            Imgproc.connectedComponents(mask, lab, connectivity, CvType.CV_32S)
-            val a = IntArray(n)
-            lab.get(0, 0, a)
-            lab.release()
-            return a
-        }
-
-        private fun bytesOf(m: Mat): ByteArray = ByteArray(n).also { m.get(0, 0, it) }
-
-        private inline fun maskOf(labels: IntArray, keep: (Int) -> Boolean): Mat {
-            val b = ByteArray(n)
-            for (i in 0 until n) { val l = labels[i]; if (l != 0 && keep(l)) b[i] = -1 }
-            return Mat(h, w, CvType.CV_8UC1).apply { put(0, 0, b) }
-        }
-
         override fun close() {
             ink.release(); rawInk.release(); paper.release(); autoMask?.release()
+            autoLabels?.release(); inkLabels?.release(); paperLabels?.release()
         }
     }
 
@@ -761,13 +807,9 @@ object Segmentation {
                 any = any or remove[i]
             }
             if (any) {
-                val n = mask.rows() * mask.cols()
-                val lab = IntArray(n)
-                labels.get(0, 0, lab)
-                val px = ByteArray(n)
-                mask.get(0, 0, px)
-                for (i in 0 until n) if (remove[lab[i]]) px[i] = 0
-                mask.put(0, 0, px)
+                val gone = Labels(labels, count).maskOf { remove[it] }
+                Core.subtract(mask, gone, mask)
+                gone.release()
             }
         }
         labels.release(); stats.release(); centroids.release()
