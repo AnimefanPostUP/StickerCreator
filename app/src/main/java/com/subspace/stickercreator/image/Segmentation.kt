@@ -40,6 +40,57 @@ object Segmentation {
         override fun close() { line.release(); specks.release() }
     }
 
+    /**
+     * One closed contour with the runs of points marked [inside] (the brushed part) replaced by
+     * cubic Hermite curves from the last point before each run to the first point after it,
+     * tangents taken from up to [k] points of the edge outside the brush on either side.
+     */
+    private fun rebuildEdge(pts: Array<Point>, inside: BooleanArray, k: Int): List<Point> {
+        val m = pts.size
+        val s0 = inside.indexOfFirst { !it } // start on the edge outside the brush
+        fun at(j: Int) = pts[((s0 + j) % m + m) % m]
+        fun inAt(j: Int) = inside[((s0 + j) % m + m) % m]
+        val out = ArrayList<Point>(m)
+        var j = 0
+        while (j < m) {
+            if (!inAt(j)) { out += at(j); j++; continue }
+            var e = j
+            while (e + 1 < m && inAt(e + 1)) e++
+            val a = at(j - 1)
+            val b = at(e + 1)
+            // edge direction arriving at a / leaving b (outside the brush only)
+            var back = 1
+            while (back < k && !inAt(j - 1 - back) && back < m) back++
+            var fwd = 1
+            while (fwd < k && !inAt(e + 1 + fwd) && fwd < m) fwd++
+            val pa = at(j - 1 - back)
+            val pb = at(e + 1 + fwd)
+            val chord = kotlin.math.hypot(b.x - a.x, b.y - a.y)
+            fun unit(dx: Double, dy: Double): Pair<Double, Double> {
+                val l = kotlin.math.hypot(dx, dy)
+                return if (l < 1e-6) (b.x - a.x) / max(chord, 1e-6) to (b.y - a.y) / max(chord, 1e-6) else dx / l to dy / l
+            }
+            val (tax, tay) = unit(a.x - pa.x, a.y - pa.y)
+            val (tbx, tby) = unit(pb.x - b.x, pb.y - b.y)
+            val steps = max(2, chord.roundToInt())
+            for (q in 1 until steps) {
+                val t = q.toDouble() / steps
+                val t2 = t * t
+                val t3 = t2 * t
+                val h00 = 2 * t3 - 3 * t2 + 1
+                val h10 = t3 - 2 * t2 + t
+                val h01 = -2 * t3 + 3 * t2
+                val h11 = t3 - t2
+                out += Point(
+                    h00 * a.x + h10 * tax * chord + h01 * b.x + h11 * tbx * chord,
+                    h00 * a.y + h10 * tay * chord + h01 * b.y + h11 * tby * chord,
+                )
+            }
+            j = e + 1
+        }
+        return out
+    }
+
     class Context(private val flat: Mat, private val p: Params) : AutoCloseable {
         val w = flat.cols()
         val h = flat.rows()
@@ -169,61 +220,90 @@ object Segmentation {
         }
 
         /**
-         * Refine brush optimized for lines: the line under [stroke] repaired.
-         *  - how thick the line is is measured under the brush; an opening a bit smaller than
-         *    that removes everything narrower than the line (specks, bumps, hairs sticking out)
-         *    while the line itself survives;
-         *  - the contour is smoothed (blur + threshold) and small breaks are closed;
-         *  - ink blobs lying completely inside the brush are specks (a line runs out of it).
-         * @return [LineRepair.line] = the cleaned line (whole image, so callers can use it as a
-         *   barrier), [LineRepair.specks] = ink under the brush that is not part of it.
+         * Refine brush optimized for lines: the line under [stroke] reconstructed.
+         * The edges of the (black) line are traced as contours. Wherever an edge runs through the
+         * brush, that part (speck, bump, dent, fringe) is replaced by a smooth curve continuing the
+         * edge from where it enters the brush to where it leaves it, in the directions it has
+         * there. Ink lying completely inside the brush is a speck and is dropped.
+         * @return [LineRepair.line] = the line with the brushed part rebuilt (whole image),
+         *   [LineRepair.specks] = ink under the brush outside the rebuilt line.
          */
         fun refineLines(stroke: Mat): LineRepair {
-            val dist = Mat()
-            Imgproc.distanceTransform(rawInk, dist, Imgproc.DIST_L2, 3)
-            val inside = Mat()
-            Core.bitwise_and(rawInk, stroke, inside)
-            val vals = FloatArray(n).also { dist.get(0, 0, it) }
-            val msk = bytesOf(inside)
-            inside.release(); dist.release()
-            val under = ArrayList<Float>()
-            for (i in 0 until n) if (msk[i].toInt() != 0) under += vals[i]
-            if (under.isEmpty()) {
-                return LineRepair(Mat.zeros(h, w, CvType.CV_8UC1), Mat.zeros(h, w, CvType.CV_8UC1))
+            val bb = Imgproc.boundingRect(stroke)
+            if (bb.width == 0 || bb.height == 0) {
+                return LineRepair(rawInk.clone(), Mat.zeros(h, w, CvType.CV_8UC1))
             }
-            under.sort()
-            // half the line width: deep pixels of a uniform line are ~ evenly spread 0..t
-            val half = max(1f, under[(under.size * 0.9f).toInt().coerceAtMost(under.size - 1)] / 0.9f)
+            // brush radius from the stroke itself (deepest point of its area)
+            val sd = Mat()
+            val sSub = stroke.submat(bb)
+            Imgproc.distanceTransform(sSub, sd, Imgproc.DIST_L2, 3)
+            sSub.release()
+            val radius = max(2.0, Core.minMaxLoc(sd).maxVal)
+            sd.release()
 
-            val opened = openByDistance(rawInk, max(1f, half * 0.75f))
+            // work area: the stroke plus room for the edges' run-up on both sides
+            val margin = max(10, (radius * 1.5).roundToInt())
+            val x0 = max(0, bb.x - margin)
+            val y0 = max(0, bb.y - margin)
+            val x1 = min(w, bb.x + bb.width + margin)
+            val y1 = min(h, bb.y + bb.height + margin)
+            val roi = Rect(x0, y0, x1 - x0, y1 - y0)
+            val rw = roi.width
+            val rh = roi.height
+
+            // slightly smoothed ink, so 1 px jaggies do not count as the edge direction
+            val inkRoi = rawInk.submat(roi)
             val soft = Mat()
-            Imgproc.GaussianBlur(opened, soft, Size(0.0, 0.0), max(0.8, half * 0.3).toDouble())
-            opened.release()
-            val smooth = Mat()
-            Imgproc.threshold(soft, smooth, 120.0, 255.0, Imgproc.THRESH_BINARY)
+            Imgproc.GaussianBlur(inkRoi, soft, Size(0.0, 0.0), 0.9)
+            val ink = Mat()
+            Imgproc.threshold(soft, ink, 127.0, 255.0, Imgproc.THRESH_BINARY)
             soft.release()
-            val line = closeByDistance(smooth, max(1.5f, half * 0.5f))
-            smooth.release()
 
-            // parts of the cleaned line that never leave the brush are specks too
-            val ring = Mat()
-            Imgproc.dilate(stroke, ring, Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0)))
-            val outsideBrush = Mat()
-            Core.bitwise_not(ring, outsideBrush)
-            Core.bitwise_and(outsideBrush, line, outsideBrush)
-            ring.release()
-            val kept = reachedFrom(outsideBrush, line)
-            Core.bitwise_or(kept, outsideBrush, kept)
-            outsideBrush.release(); line.release()
+            val stRoi = stroke.submat(roi)
+            val st = ByteArray(rw * rh).also { stRoi.get(0, 0, it) }
 
-            // specks: ink under the brush away from the cleaned line (its soft rim is line)
-            val near = Mat()
-            Imgproc.dilate(kept, near, Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0)))
+            val contours = ArrayList<MatOfPoint>()
+            val hier = Mat()
+            Imgproc.findContours(ink, contours, hier, Imgproc.RETR_CCOMP, Imgproc.CHAIN_APPROX_NONE)
+            hier.release()
+            ink.release()
+            val k = (radius * 0.6).roundToInt().coerceIn(4, 40)
+            val rebuilt = ArrayList<MatOfPoint>()
+            for (c in contours) {
+                val pts = c.toArray()
+                c.release()
+                val m = pts.size
+                if (m < 3) continue
+                val inside = BooleanArray(m) { i ->
+                    val x = pts[i].x.toInt().coerceIn(0, rw - 1)
+                    val y = pts[i].y.toInt().coerceIn(0, rh - 1)
+                    st[y * rw + x].toInt() != 0
+                }
+                if (inside.all { it }) continue // a speck (or hole) completely inside the brush
+                if (inside.none { it }) { rebuilt += MatOfPoint(*pts); continue }
+                rebuilt += MatOfPoint(*rebuildEdge(pts, inside, k).toTypedArray())
+            }
+            val line = Mat.zeros(rh, rw, CvType.CV_8UC1)
+            if (rebuilt.isNotEmpty()) Imgproc.fillPoly(line, rebuilt, Scalar(255.0))
+            rebuilt.forEach { it.release() }
+
+            // full-size line: rebuilt inside the brush, the ink as it is elsewhere
+            val full = rawInk.clone()
+            val fullRoi = full.submat(roi)
+            val keepOut = Mat()
+            Core.bitwise_not(stRoi, keepOut)
+            Core.bitwise_and(inkRoi, keepOut, keepOut)
+            val inBrush = Mat()
+            Core.bitwise_and(line, stRoi, inBrush)
+            Core.bitwise_or(keepOut, inBrush, keepOut)
+            keepOut.copyTo(fullRoi)
+            listOf(keepOut, inBrush, line, fullRoi, stRoi, inkRoi).forEach { it.release() }
+
+            // specks: ink under the brush outside the rebuilt line
             val specks = Mat()
-            Core.subtract(rawInk, near, specks)
+            Core.subtract(rawInk, full, specks)
             Core.bitwise_and(specks, stroke, specks)
-            near.release()
-            return LineRepair(kept, specks)
+            return LineRepair(full, specks)
         }
 
         /**
@@ -234,8 +314,7 @@ object Segmentation {
          */
         fun lineRepair(cur: Mat, stroke: Mat): Mat {
             val rep = refineLines(stroke)
-            val barrier = Mat()
-            Imgproc.dilate(rep.line, barrier, Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0)))
+            val barrier = rep.line.clone()
             val notCur = Mat()
             Core.bitwise_not(cur, notCur)
             val loose = Mat()
