@@ -82,6 +82,29 @@ import com.subspace.stickercreator.data.AppPrefs
 import com.subspace.stickercreator.data.PresetRepository
 import com.subspace.stickercreator.ui.common.GeneralSettings
 import com.subspace.stickercreator.ui.common.HoverPanel
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Surface
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
+import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -116,7 +139,13 @@ fun HomeScreen(
     val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) videoUri = uri
     }
-    var grid by remember { mutableStateOf(prefs.getBoolean("grid", false)) }
+    // project layout: 1 = list, 3 / 4 / 5 = grid columns (the button cycles through them)
+    var columns by remember {
+        mutableIntStateOf(prefs.getInt("columns", if (prefs.getBoolean("grid", false)) 3 else 1).let { if (it in COLUMN_MODES) it else 1 })
+    }
+    // "new sticker" panel hanging from the top; slid up it is just the "Scan New" button
+    var newOpen by remember { mutableStateOf(prefs.getBoolean("newOpen", true)) }
+    fun setNewOpen(v: Boolean) { newOpen = v; prefs.edit().putBoolean("newOpen", v).apply() }
     // app-wide settings (editor resolution, saving, preset for new projects)
     var settingsOpen by remember { mutableStateOf(false) }
     val appPrefs = remember { AppPrefs.get(ctx) }
@@ -173,22 +202,12 @@ fun HomeScreen(
         },
     ) { pad ->
         Box(Modifier.fillMaxSize().padding(pad)) {
-            val full: (LazyGridItemSpanScope.() -> GridItemSpan) = { GridItemSpan(maxLineSpan) }
-            LazyVerticalGrid(
-                columns = GridCells.Adaptive(104.dp),
-                modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                item(span = full) {
+            Column(Modifier.fillMaxSize()) {
+                TopDropPanel(open = newOpen, onOpenChange = ::setNewOpen) {
                     ActionCard(Icons.Filled.PhotoCamera, "Photo", "One photo (lens + angle corrected), then cut out and edit. You can add more shots later.", onQuickPhoto)
-                }
-                item(span = full) {
                     ActionCard(Icons.Filled.PhotoLibrary, "Import from gallery", "Edit a photo you already took.") {
                         picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                     }
-                }
-                item(span = full) {
                     ActionCard(
                         Icons.Filled.Videocam, "Video (assemble from frames)",
                         "Pick a short, steady video of the drawing: the sharpest frames are aligned and merged " +
@@ -196,16 +215,12 @@ fun HomeScreen(
                     ) {
                         videoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
                     }
-                }
-                item(span = full) {
                     ActionCard(
                         Icons.Filled.BurstMode, "Detail burst (high resolution)",
                         "Hold still while a fast series of frames is taken; they are merged into one sharper, " +
                             "higher-resolution, low-noise picture. Remove glare afterwards from the editor.",
                         onBurst,
                     )
-                }
-                item(span = full) {
                     ActionCard(
                         Icons.Filled.AutoAwesomeMotion, "Remove glare (multiple lights)",
                         "Reference shot first, then shots with the light or angle changed. Wherever the reference " +
@@ -214,16 +229,33 @@ fun HomeScreen(
                     )
                 }
                 if (projects.isNotEmpty()) {
-                    item(span = full) {
-                        Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text("Projects", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                            IconButton(onClick = { grid = !grid; prefs.edit().putBoolean("grid", grid).apply() }) {
-                                if (grid) Icon(Icons.AutoMirrored.Filled.ViewList, "Show as list")
-                                else Icon(Icons.Filled.GridView, "Show as grid")
+                    Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Projects", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                        IconButton(onClick = {
+                            columns = COLUMN_MODES[(COLUMN_MODES.indexOf(columns) + 1) % COLUMN_MODES.size]
+                            prefs.edit().putInt("columns", columns).apply()
+                        }) {
+                            if (columns == 1) Icon(Icons.AutoMirrored.Filled.ViewList, "List – tap for grid")
+                            else Box(contentAlignment = Alignment.BottomEnd) {
+                                Icon(Icons.Filled.GridView, "$columns columns – tap for more")
+                                Text(
+                                    "$columns", fontSize = 9.sp, fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.offset(x = 4.dp, y = 4.dp)
+                                        .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(6.dp))
+                                        .padding(horizontal = 3.dp),
+                                )
                             }
                         }
                     }
-                    if (grid) {
+                }
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(columns),
+                    modifier = Modifier.fillMaxWidth().weight(1f).padding(horizontal = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(if (columns >= 5) 6.dp else 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(if (columns >= 5) 6.dp else 10.dp),
+                ) {
+                    if (columns > 1) {
                         items(projects, key = { it.dir.name }) { p ->
                             Box(
                                 Modifier.aspectRatio(1f).clip(RoundedCornerShape(10.dp))
@@ -240,7 +272,7 @@ fun HomeScreen(
                             }
                         }
                     } else {
-                        items(projects, key = { it.dir.name }, span = { GridItemSpan(maxLineSpan) }) { p ->
+                        items(projects, key = { it.dir.name }) { p ->
                             Card(Modifier.fillMaxWidth().clickable { onOpenProject(p.dir.name) }) {
                                 Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                                     p.thumb?.let {
@@ -259,8 +291,8 @@ fun HomeScreen(
                             }
                         }
                     }
+                    item(span = { GridItemSpan(maxLineSpan) }) { Spacer(Modifier.padding(8.dp)) }
                 }
-                item(span = full) { Spacer(Modifier.padding(8.dp)) }
             }
             HoverPanel(
                 visible = settingsOpen,
@@ -371,6 +403,82 @@ private fun ActionCard(icon: ImageVector, title: String, text: String, onClick: 
             Column {
                 Text(title, style = MaterialTheme.typography.titleMedium)
                 Text(text, style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
+private val COLUMN_MODES = listOf(1, 3, 4, 5)
+
+/**
+ * Like the editor's hover panel, upside down: hangs from the top with rounded bottom corners and
+ * a handle at the bottom. Slide it up (or tap the arrow) to fold it into a "Scan New" button;
+ * tap or pull that button down to open it again.
+ */
+@Composable
+private fun TopDropPanel(open: Boolean, onOpenChange: (Boolean) -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    val drag = remember { Animatable(0f) }
+    val scope = rememberCoroutineScope()
+    val threshold = with(LocalDensity.current) { 60.dp.toPx() }
+    AnimatedContent(
+        targetState = open,
+        transitionSpec = {
+            (expandVertically(expandFrom = Alignment.Top) + fadeIn()) togetherWith
+                (shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut())
+        },
+        label = "newPanel",
+    ) { isOpen ->
+        if (isOpen) {
+            Surface(
+                shape = RoundedCornerShape(bottomStart = 18.dp, bottomEnd = 18.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                shadowElevation = 8.dp,
+                modifier = Modifier.fillMaxWidth()
+                    .offset { IntOffset(0, drag.value.roundToInt()) }
+                    .draggable(
+                        rememberDraggableState { d -> scope.launch { drag.snapTo((drag.value + d).coerceAtMost(0f)) } },
+                        Orientation.Vertical,
+                        onDragStopped = {
+                            if (drag.value < -threshold) { onOpenChange(false); drag.snapTo(0f) } else drag.animateTo(0f)
+                        },
+                    ),
+            ) {
+                Column(Modifier.padding(horizontal = 12.dp).padding(top = 4.dp)) {
+                    Column(
+                        Modifier.fillMaxWidth().heightIn(max = 430.dp).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        content = content,
+                    )
+                    // handle: drag up or tap to fold
+                    Box(
+                        Modifier.fillMaxWidth().clickable { onOpenChange(false) }.padding(vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(Icons.Filled.KeyboardArrowUp, "Fold up", tint = MaterialTheme.colorScheme.outline, modifier = Modifier.size(18.dp))
+                            Box(Modifier.width(36.dp).height(4.dp).background(MaterialTheme.colorScheme.outline, RoundedCornerShape(2.dp)))
+                        }
+                    }
+                }
+            }
+        } else {
+            Box(
+                Modifier.fillMaxWidth().padding(top = 4.dp)
+                    .draggable(
+                        rememberDraggableState { d -> scope.launch { drag.snapTo((drag.value + d).coerceAtLeast(0f)) } },
+                        Orientation.Vertical,
+                        onDragStopped = {
+                            if (drag.value > threshold / 2) onOpenChange(true)
+                            drag.snapTo(0f)
+                        },
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                FilledTonalButton(onClick = { onOpenChange(true) }) {
+                    Icon(Icons.Filled.KeyboardArrowDown, null, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Scan New")
+                }
             }
         }
     }
