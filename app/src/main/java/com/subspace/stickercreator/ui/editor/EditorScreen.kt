@@ -666,9 +666,10 @@ fun EditorScreen(
     }
 
     if (saveDialog) {
+        val prefsApp = prefs
         val prefs = remember { ctx.getSharedPreferences("export", Context.MODE_PRIVATE) }
         // the choice is remembered as soon as it is made (also when the dialog is cancelled)
-        var width by remember { mutableIntStateOf(prefs.getInt("width", 1024)) } // 0 = original
+        var width by remember { mutableIntStateOf(prefs.getInt("width", 1024)) } // 0 = original, -1 = editor resolution
         var square by remember { mutableStateOf(prefs.getBoolean("square", false)) }
         fun pickWidth(w: Int) { width = w; prefs.edit().putInt("width", w).apply() }
         AlertDialog(
@@ -685,7 +686,7 @@ fun EditorScreen(
                         fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(top = 4.dp),
                     )
-                    for (w in listOf(512, 1024, 2048, 4096, 0)) {
+                    for (w in listOf(512, 1024, 2048, 4096, 0, -1)) {
                         Row(
                             Modifier.fillMaxWidth().clickable { pickWidth(w) }.padding(vertical = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -694,6 +695,7 @@ fun EditorScreen(
                             Text(
                                 when {
                                     w == 0 -> "Original (as rendered)"
+                                    w == -1 -> "Editor resolution (${prefsApp.editorResolution} px, instant)"
                                     square -> "$w × $w px"
                                     else -> "$w px"
                                 },
@@ -706,7 +708,7 @@ fun EditorScreen(
                 TextButton(onClick = {
                     prefs.edit().putInt("width", width).putBoolean("square", square).apply()
                     saveDialog = false
-                    vm.export(width.takeIf { it > 0 }, square)
+                    vm.export(width.takeIf { it > 0 }, square, fromEditor = width == -1)
                 }) { Text("Save PNG") }
             },
             dismissButton = { TextButton(onClick = { saveDialog = false }) { Text("Cancel") } },
