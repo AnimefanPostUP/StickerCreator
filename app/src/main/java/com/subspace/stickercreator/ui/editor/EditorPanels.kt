@@ -66,6 +66,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.subspace.stickercreator.data.BrushKind
 import com.subspace.stickercreator.data.BrushStroke
+import com.subspace.stickercreator.data.EditorDoc
 import com.subspace.stickercreator.data.RetouchOp
 import com.subspace.stickercreator.data.RetouchTool
 import com.subspace.stickercreator.data.InkMode
@@ -115,7 +116,7 @@ internal class ToolState(tool: SelectTool = SelectTool.LASSO, radius: Float = 0.
         val k = SelectionOp.toolKey(tool, brush)
         return SelectionOp(
             tool = tool, mode = mode,
-            points = points.flatMap { listOf(it.x, it.y) },
+            points = compactPoints(points, if (tool == SelectTool.BRUSH) (radius * 0.12f).coerceIn(1.5e-4f, 2e-3f) else 2.5e-4f, tool == SelectTool.POLYGON),
             smart = smart, brush = brush, radius = radius,
             lines = tool == SelectTool.BRUSH && brush == BrushKind.REFINE && lines,
             tolerance = tolerance[k], gapClose = gap[k],
@@ -129,6 +130,57 @@ internal class ToolState(tool: SelectTool = SelectTool.LASSO, radius: Float = 0.
     }
 
     fun snapshot() = ToolSnapshot(tool, mode, brush, radius, smart, lines, tolerance.toMap(), gap.toMap(), inner)
+}
+
+/**
+ * Stroke points as stored in the document: points that do not change the shape by more than
+ * [tolerance] (normalized units) are dropped (Ramer-Douglas-Peucker), coordinates rounded to
+ * 5 decimals (far below a pixel). Keeps saved projects and the undo history small.
+ * [keepAll]: polygon corners, only rounded.
+ */
+internal fun compactPoints(points: List<Offset>, tolerance: Float, keepAll: Boolean = false): List<Float> {
+    val kept = if (keepAll || points.size < 3) points else {
+        val keep = BooleanArray(points.size)
+        keep[0] = true; keep[points.size - 1] = true
+        val stack = ArrayDeque<Pair<Int, Int>>()
+        stack.addLast(0 to points.size - 1)
+        while (stack.isNotEmpty()) {
+            val (a, b) = stack.removeLast()
+            if (b - a < 2) continue
+            val pa = points[a]; val pb = points[b]
+            val dx = pb.x - pa.x; val dy = pb.y - pa.y
+            val len = kotlin.math.sqrt(dx * dx + dy * dy)
+            var worst = -1; var worstD = tolerance
+            for (i in a + 1 until b) {
+                val p = points[i]
+                val d = if (len < 1e-9f) (p - pa).getDistance() else abs((p.x - pa.x) * dy - (p.y - pa.y) * dx) / len
+                if (d > worstD) { worstD = d; worst = i }
+            }
+            if (worst >= 0) {
+                keep[worst] = true
+                stack.addLast(a to worst); stack.addLast(worst to b)
+            }
+        }
+        points.filterIndexed { i, _ -> keep[i] }
+    }
+    fun r(v: Float) = Math.round(v * 1e5f) / 1e5f
+    return kept.flatMap { listOf(r(it.x), r(it.y)) }
+}
+
+/** Every stroke of [doc] compacted ([compactPoints]); for documents saved before compaction. */
+internal fun compactDoc(doc: EditorDoc): EditorDoc {
+    fun pts(p: List<Float>) = p.chunked(2).filter { it.size == 2 }.map { Offset(it[0], it[1]) }
+    fun tol(r: Float) = (r * 0.12f).coerceIn(1.5e-4f, 2e-3f)
+    fun op(o: SelectionOp) = o.copy(
+        points = compactPoints(pts(o.points), if (o.tool == SelectTool.BRUSH) tol(o.radius) else 2.5e-4f, o.tool == SelectTool.POLYGON),
+        protect = o.protect.map { it.copy(points = compactPoints(pts(it.points), tol(it.radius))) },
+    )
+    return doc.copy(
+        ops = doc.ops.map(::op),
+        inkOps = doc.inkOps.map { it.copy(shape = op(it.shape)) },
+        edgeOps = doc.edgeOps.map { it.copy(shape = op(it.shape)) },
+        retouch = doc.retouch.map { it.copy(stroke = it.stroke.copy(points = compactPoints(pts(it.stroke.points), tol(it.stroke.radius)))) },
+    )
 }
 
 /** Ink tab: local sensitivity painting (same shape tools as the selection). */

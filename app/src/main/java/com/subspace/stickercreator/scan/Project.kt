@@ -5,7 +5,10 @@ import com.subspace.stickercreator.data.EditorDoc
 import com.subspace.stickercreator.image.BitmapIO
 import com.subspace.stickercreator.image.LinearColor
 import com.subspace.stickercreator.image.PaperIllumination
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.decodeFromStream
+import kotlinx.serialization.json.encodeToStream
 import kotlinx.serialization.json.Json
 import org.opencv.android.Utils
 import org.opencv.core.Core
@@ -473,6 +476,7 @@ class Project private constructor(val dir: File, manifest: ProjectManifest) : Au
         /** Long side of burst results; matches the editor's export size (more would be dropped there). */
         const val BURST_MAX = 4096
         private const val MANIFEST = "manifest.json"
+        private const val DOC = "doc.json"
         private const val REFERENCE = "reference.jpg"
         private const val DETAIL_CAP = 60.0
         private const val STACK = "stack.bin"
@@ -500,11 +504,35 @@ class Project private constructor(val dir: File, manifest: ProjectManifest) : Au
             tmp.renameTo(File(dir, MANIFEST))
         }
 
-        /** Saves the editor state without loading the (heavy) project. */
+        /**
+         * Saves the editor state to its own file, streamed (no image-sized strings, the manifest
+         * is not read or rewritten).
+         */
+        @OptIn(ExperimentalSerializationApi::class)
         @Synchronized
         fun saveDoc(dir: File, doc: EditorDoc) {
-            val m = readManifest(dir) ?: return
-            writeManifest(dir, m.copy(doc = doc))
+            val tmp = File(dir, "$DOC.tmp")
+            tmp.outputStream().buffered().use { json.encodeToStream(EditorDoc.serializer(), doc, it) }
+            tmp.renameTo(File(dir, DOC))
+        }
+
+        /**
+         * The editor state: its own file, or (older projects) the one inside the manifest, which
+         * is then moved out so the manifest stays small.
+         */
+        @OptIn(ExperimentalSerializationApi::class)
+        @Synchronized
+        fun loadDoc(dir: File, m: ProjectManifest): EditorDoc {
+            val f = File(dir, DOC)
+            val doc = if (f.exists()) {
+                runCatching { f.inputStream().buffered().use { json.decodeFromStream(EditorDoc.serializer(), it) } }
+                    .getOrElse { m.doc }
+            } else m.doc
+            if (m.doc != EditorDoc()) {
+                if (!f.exists()) saveDoc(dir, doc)
+                writeManifest(dir, m.copy(doc = EditorDoc()))
+            }
+            return doc
         }
 
         /** Stores the editor's selection so stacking can focus on the drawing. */

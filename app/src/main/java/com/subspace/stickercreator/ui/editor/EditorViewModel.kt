@@ -16,6 +16,7 @@ import com.subspace.stickercreator.data.SelectTool
 import com.subspace.stickercreator.data.ToolPrefs
 import com.subspace.stickercreator.image.ViewOptions
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
@@ -149,7 +150,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 _ui.update { it.copy(message = "Project not found") }
                 return@launch
             }
-            var doc = m.doc
+            var doc = compactDoc(Project.loadDoc(dir, m))
             // a new project: start with the automatic preset, if one is set
             if (doc == EditorDoc()) {
                 appPrefs.settings.value.autoPreset?.let(presets::find)?.let { p ->
@@ -277,8 +278,22 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     private fun historyChanged() {
         _ui.update { it.copy(canUndo = hIndex > 0, canRedo = hIndex < history.size - 1) }
         val dir = projectDir ?: return
-        val doc = _ui.value.doc
-        viewModelScope.launch(Dispatchers.IO) { Project.saveDoc(dir, doc) }
+        saveRequests.value = dir to _ui.value.doc
+    }
+
+    /** The newest state to save; saved one at a time, intermediate states are skipped. */
+    private val saveRequests = MutableStateFlow<Pair<File, EditorDoc>?>(null)
+    @Volatile private var lastSaved: EditorDoc? = null
+
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            saveRequests.collectLatest { r ->
+                r ?: return@collectLatest
+                delay(400) // a burst of edits (strokes, undo) is saved once
+                withContext(NonCancellable) { Project.saveDoc(r.first, r.second) }
+                lastSaved = r.second
+            }
+        }
     }
 
     fun addOp(op: SelectionOp) = edit { d ->
@@ -452,6 +467,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(exporting = true, exportProgress = 0f, exportStep = "Loading full-resolution image…", exportResult = null) }
         viewModelScope.launch(Dispatchers.Default) {
             val doc = _ui.value.doc
+            val workEdge = exportEdge(_ui.value, width, square)
             val t0 = System.nanoTime()
             fun ms() = (System.nanoTime() - t0) / 1_000_000
             fun step(p: Float, s: String) = _ui.update { it.copy(exportProgress = p, exportStep = s) }
@@ -470,7 +486,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                     val full = BitmapIO.decode(File(dir, Project.SOURCE), maxEdge)
                     Log.i(EXPORT_TAG, "source ${full.width}x${full.height} (${ms()} ms), " + memInfo())
                     step(0.1f, "Cutting out and applying edits (${full.width} × ${full.height})…")
-                    return StickerPipeline(full).use { p ->
+                    return StickerPipeline(full, lowMemory = true).use { p ->
                         val eff = doc.effective()
                         val layers = p.prepare(eff)
                         Log.i(EXPORT_TAG, "layers prepared (${ms()} ms), " + memInfo())
@@ -480,13 +496,28 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 // out of memory: try again smaller rather than failing
                 var out: Bitmap? = null
-                for (edge in EXPORT_SIZES) {
+                // the preview already has everything prepared at a resolution that is enough:
+                // render from it instead of redoing the cutout at a higher resolution
+                val previewEdge = max(_ui.value.imageW, _ui.value.imageH)
+                if (workEdge <= previewEdge) {
+                    step(0.5f, "Rendering from the preview…")
+                    out = mutex.withLock {
+                        val p = pipeline ?: return@withLock null
+                        val eff = doc.effective()
+                        renderer.render(p.prepare(eff), eff.settings)
+                    }
+                    Log.i(EXPORT_TAG, "rendered from the preview pipeline ($previewEdge px, needed $workEdge)")
+                }
+                val sizes = listOf(workEdge, workEdge * 3 / 4, workEdge / 2).filter { it >= MIN_EXPORT_EDGE }.ifEmpty { listOf(workEdge) }
+                Log.i(EXPORT_TAG, "working resolution $workEdge px (long edge)")
+                for (edge in sizes) {
+                    if (out != null) break
                     try {
                         out = renderAt(edge)
                         break
                     } catch (e: OutOfMemoryError) {
                         Log.w(EXPORT_TAG, "out of memory at $edge px (${memInfo()}), retrying smaller", e)
-                        if (edge == EXPORT_SIZES.last()) throw e
+                        if (edge == sizes.last()) throw e
                         reduced = true
                         System.gc()
                     }
@@ -524,6 +555,35 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
         }
+    }
+
+    /**
+     * Long edge to process the photo at for an export of [width] px (square: the square's side).
+     * Only as large as the sticker needs: its extent in the photo comes from the selection
+     * outline (plus border); a 1024 px sticker does not need the full 16 MP photo. No width =
+     * full resolution.
+     */
+    private fun exportEdge(ui: Ui, width: Int?, square: Boolean): Int {
+        if (width == null || ui.outline.isEmpty() || ui.imageW <= 0 || ui.imageH <= 0) return StickerPipeline.EXPORT_MAX
+        var x0 = 1f; var y0 = 1f; var x1 = 0f; var y1 = 0f
+        for (poly in ui.outline) {
+            var i = 0
+            while (i + 1 < poly.size) {
+                x0 = min(x0, poly[i]); x1 = max(x1, poly[i])
+                y0 = min(y0, poly[i + 1]); y1 = max(y1, poly[i + 1])
+                i += 2
+            }
+        }
+        if (x1 <= x0 || y1 <= y0) return StickerPipeline.EXPORT_MAX
+        val long = max(ui.imageW, ui.imageH).toFloat()
+        val short = min(ui.imageW, ui.imageH)
+        // sticker extent as a fraction of the photo's long edge, border and padding included
+        val border = (ui.doc.settings.effective().toPixels(short).borderPx + 8f) / long
+        val w = (x1 - x0) * ui.imageW / long + 2 * border
+        val h = (y1 - y0) * ui.imageH / long + 2 * border
+        val extent = if (square) max(w, h) else w
+        val need = width * EXPORT_OVERSAMPLE / extent
+        return need.toInt().coerceIn(MIN_EXPORT_EDGE, StickerPipeline.EXPORT_MAX)
     }
 
     private fun memInfo(): String {
@@ -579,6 +639,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        // a save still waiting: write it (the scope is gone)
+        saveRequests.value?.let { (dir, doc) -> if (doc !== lastSaved) Thread { Project.saveDoc(dir, doc) }.start() }
         renderer.close()
         pipeline?.close()
         thumbRenderer.close()
@@ -587,8 +649,10 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         private const val EXPORT_TAG = "Export"
-        /** Export resolutions (long edge) tried in order when memory runs out. */
-        private val EXPORT_SIZES = listOf(StickerPipeline.EXPORT_MAX, 3072, 2048)
+        /** Export never works below this long edge (unless the photo is smaller). */
+        private const val MIN_EXPORT_EDGE = 1200
+        /** Working resolution over the output size (resampled down at the end: crisper). */
+        private const val EXPORT_OVERSAMPLE = 1.25f
         private const val MAX_HISTORY = 100
         private const val THUMB_MAX = 220
     }

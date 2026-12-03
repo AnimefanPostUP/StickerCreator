@@ -17,6 +17,17 @@ enum class RenderMode(val label: String) {
 @Serializable
 enum class EdgeColor(val label: String) { NONE("None"), BLACK("Black"), WHITE("White"), CUSTOM("Color") }
 
+/** What the edge fix does along one outline. */
+@Serializable
+enum class EdgeMode(val label: String) {
+    /** Lays a color onto the band along the edge (and / or softens it). */
+    ADD("Add edge"),
+    /** Fades the chosen pixels in the band out (the outline gets thinner). */
+    REMOVE("Remove edge"),
+    /** Only the white fringe between the line and the transparent area: removed or painted. */
+    FILTER("Filter edge"),
+}
+
 /** Edge fix in remove mode: which pixels along the edge become transparent. */
 @Serializable
 enum class EdgeRemove(val label: String) { LIGHT("Light"), DARK("Dark"), ALL("All") }
@@ -33,11 +44,22 @@ data class EdgeStyle(
     val soften: Float = 0f,
     val color: EdgeColor = EdgeColor.BLACK,
     val colorArgb: Int = 0xFF000000.toInt(),
-    /** Remove (make transparent) the edge pixels instead of painting them. */
+    /** (older documents) remove instead of paint; see [effectiveMode]. */
     val remove: Boolean = false,
+    val mode: EdgeMode? = null,
+    /** Filter edge: paint the white fringe ([color]) instead of removing it. */
+    val filterPaint: Boolean = false,
+    /** Filter edge: 0..1, higher = grayer pixels count as fringe too. */
+    val tolerance: Float = 0.5f,
     /** Remove mode: which pixels go (light = paper fringe). */
     val removeWhat: EdgeRemove = EdgeRemove.LIGHT,
-)
+) {
+    val effectiveMode: EdgeMode get() = mode ?: if (remove) EdgeMode.REMOVE else EdgeMode.ADD
+
+    /** Whether this side makes pixels transparent (changes the mask). */
+    val changesMask: Boolean
+        get() = effectiveMode == EdgeMode.REMOVE || (effectiveMode == EdgeMode.FILTER && !filterPaint)
+}
 
 /** How the ink color is combined with the colors below it (Color / High contrast). */
 @Serializable

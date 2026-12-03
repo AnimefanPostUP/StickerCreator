@@ -107,6 +107,7 @@ import com.subspace.stickercreator.data.AppSettings
 import com.subspace.stickercreator.data.BrushStroke
 import com.subspace.stickercreator.data.CompareMode
 import com.subspace.stickercreator.data.EdgeColor
+import com.subspace.stickercreator.data.EdgeMode
 import com.subspace.stickercreator.data.EdgeRemove
 import com.subspace.stickercreator.data.EdgeStyle
 import com.subspace.stickercreator.data.RetouchTool
@@ -871,11 +872,11 @@ private fun EdgeFixSettings(
         )
     }
     Hint(
-        "Paint edges lays a color onto the pixels along the cut edge and / or softens them, e.g. Black turns the " +
-            "white paper fringe between the outline and the transparent edge black, so it does not clash with the " +
-            "border (Black only darkens light pixels, White only lightens dark ones). Remove edges makes them " +
-            "transparent instead (Light = the paper fringe); the border follows. Paint with the brush above to " +
-            "make it stronger / weaker in places.",
+        "Filter edge: only the white fringe between the line and the transparent edge – the search stops at " +
+            "the first dark pixel, so black lines are never touched; Remove white makes it transparent (the line " +
+            "edge stays crisp, no gray halo), Paint white recolors it. Tolerance: how gray still counts as white. " +
+            "Add edge lays a color onto the whole band, Remove edge fades the band out (thinner outline). " +
+            "Paint with the brush above to make it stronger / weaker in places.",
     )
 }
 
@@ -888,18 +889,19 @@ private fun EdgeStyleControls(
     onCustom: () -> Unit,
     onEyedrop: () -> Unit,
 ) {
-    // paint the edge pixels, or remove them (transparent)
+    // add (paint) the edge band, remove it, or filter out only the white fringe
+    val mode = st.effectiveMode
     SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().height(32.dp)) {
-        listOf(false to "Paint edges", true to "Remove edges").forEachIndexed { i, (rm, label) ->
+        EdgeMode.entries.forEachIndexed { i, m ->
             SegmentedButton(
-                selected = st.remove == rm,
-                onClick = { onChange(st.copy(remove = rm), true) },
-                shape = SegmentedButtonDefaults.itemShape(i, 2),
+                selected = mode == m,
+                onClick = { onChange(st.copy(mode = m, remove = m == EdgeMode.REMOVE), true) },
+                shape = SegmentedButtonDefaults.itemShape(i, EdgeMode.entries.size),
                 icon = {},
-            ) { Text(label, fontSize = 11.sp, maxLines = 1) }
+            ) { Text(m.label, fontSize = 11.sp, maxLines = 1) }
         }
     }
-    if (st.remove) {
+    if (mode == EdgeMode.REMOVE) {
         SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().height(32.dp)) {
             EdgeRemove.entries.forEachIndexed { i, r ->
                 SegmentedButton(
@@ -911,6 +913,31 @@ private fun EdgeStyleControls(
             }
         }
         CompactSlider("Width", st.width, 0f..1f, 0.3f, { onChange(st.copy(width = it), false) }, commit, icon = Icons.Filled.LineWeight, track = Tracks.Width, enabled = enabled)
+        CompactSlider("Amount", st.strength, 0f..1f, 1f, { onChange(st.copy(strength = it), false) }, commit, icon = Icons.Filled.Contrast, track = Tracks.Plain, enabled = enabled)
+        return
+    }
+    if (mode == EdgeMode.FILTER) {
+        // only the white fringe: remove it, or paint it
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().height(32.dp)) {
+            listOf(false to "Remove white", true to "Paint white").forEachIndexed { i, (paint, label) ->
+                SegmentedButton(
+                    selected = st.filterPaint == paint,
+                    onClick = { onChange(st.copy(filterPaint = paint), true) },
+                    shape = SegmentedButtonDefaults.itemShape(i, 2),
+                    icon = {},
+                ) { Text(label, fontSize = 11.sp, maxLines = 1) }
+            }
+        }
+        if (st.filterPaint) {
+            ColorRow(
+                "Paint with", if (st.color == EdgeColor.CUSTOM) st.colorArgb else if (st.color == EdgeColor.WHITE) 0xFFFFFFFF.toInt() else 0xFF000000.toInt(),
+                EDGE_COLORS,
+                onPick = { c -> onChange(st.copy(color = EdgeColor.CUSTOM, colorArgb = c), true) },
+                onCustom = onCustom, onEyedropper = onEyedrop,
+            )
+        }
+        CompactSlider("Width", st.width, 0f..1f, 0.3f, { onChange(st.copy(width = it), false) }, commit, icon = Icons.Filled.LineWeight, track = Tracks.Width, enabled = enabled)
+        CompactSlider("Tolerance", st.tolerance, 0f..1f, 0.5f, { onChange(st.copy(tolerance = it), false) }, commit, icon = Icons.Filled.Tune, track = Tracks.Tolerance, enabled = enabled)
         CompactSlider("Amount", st.strength, 0f..1f, 1f, { onChange(st.copy(strength = it), false) }, commit, icon = Icons.Filled.Contrast, track = Tracks.Plain, enabled = enabled)
         return
     }

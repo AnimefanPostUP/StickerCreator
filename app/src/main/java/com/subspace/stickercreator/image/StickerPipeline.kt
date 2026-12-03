@@ -38,23 +38,23 @@ class PreparedLayers(
  * not redo the cutout, and a new brush stroke only replays the selection from that stroke on.
  * Not thread safe: use from one coroutine at a time.
  */
-class StickerPipeline(source: Bitmap) : AutoCloseable {
+class StickerPipeline(source: Bitmap, private val lowMemory: Boolean = false) : AutoCloseable {
     private val w = source.width
     private val h = source.height
     private val shortSide = min(w, h)
 
-    private val linear: Mat = LinearColor.bitmapToLinear(source)
-    private val illumination: Mat = PaperIllumination.estimate(linear)
+    // large (32-bit float, 3 channels); low memory: freed once the colors are prepared
+    private var linear: Mat? = LinearColor.bitmapToLinear(source)
+    private var illumination: Mat? = PaperIllumination.estimate(linear!!)
 
     /**
      * The selection always works on the fully light-corrected image, so look settings (paper
      * correction strength, exposure, ...) never change what gets cut out; only the selection's
      * own sensitivity settings do.
      */
-    private val maskFlat: Mat = PaperIllumination.flatten(linear, illumination, 1f)
+    private val maskFlat: Mat = PaperIllumination.flatten(linear!!, illumination!!, 1f)
 
     private var flatKey: Float? = null
-    private var flat: Mat? = null
     private var flatRgb8: Mat? = null
 
     /** The light-corrected image as is (ink source). */
@@ -74,7 +74,7 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
     private var inkOwned = false
     private var ink: Bitmap? = null
 
-    private val inkComposer = InkBiasComposer()
+    private val inkComposer = InkBiasComposer(if (lowMemory) 1 else 8)
     private var biasKey: Any? = null
     private var biasMat: Mat? = null
     private var biasBmp: Bitmap? = null
@@ -88,7 +88,7 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
     /** Edge fix over the colors and the ink source, and its local strength painting. */
     private val baseEdge = EdgeFix.Cache()
     private val inkEdge = EdgeFix.Cache()
-    private val edgeComposer = InkBiasComposer()
+    private val edgeComposer = InkBiasComposer(if (lowMemory) 1 else 8)
     /** Mask with the edge fix's removed pixels faded out (remove mode). */
     private var trimKey: Any? = null
     private var trimMask: Mat? = null
@@ -98,7 +98,7 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
     private var ctx: Segmentation.Context? = null
     /** Contexts for steps with their own sensitivity, by (tolerance, gapRadius); LRU. */
     private val opContexts = LinkedHashMap<Pair<Float, Float>, Segmentation.Context>(8, 0.75f, true)
-    private val composer = MaskComposer()
+    private val composer = MaskComposer(if (lowMemory) 1 else 24)
 
     private var maskKey: Any? = null
     private var mask: Mat? = null
@@ -130,10 +130,15 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
 
         // 1. paper flat-field
         if (flatKey != s.paperFlatten) {
-            flat?.release(); flatRgb8?.release()
-            val f = PaperIllumination.flatten(linear, illumination, s.paperFlatten)
-            flat = f
+            flatRgb8?.release()
+            val f = PaperIllumination.flatten(linear!!, illumination!!, s.paperFlatten)
             flatRgb8 = LinearColor.linearToSrgb8(f)
+            f.release() // only the 8-bit colors are used further on
+            if (lowMemory) {
+                // one-shot (export): the settings do not change, these are not needed again
+                linear?.release(); linear = null
+                illumination?.release(); illumination = null
+            }
             flatKey = s.paperFlatten
             plain = LinearColor.rgb8ToBitmap(flatRgb8!!)
             inkKey = null
@@ -411,11 +416,11 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
     fun currentMaskBitmap(): Bitmap? = maskBmp
 
     override fun close() {
-        linear.release(); illumination.release()
+        linear?.release(); illumination?.release()
         if (baseOwned) baseMat?.release()
         if (inkOwned) inkMat?.release()
         origRgb8?.release(); inkComposer.close()
-        flat?.release(); flatRgb8?.release(); simple?.release(); mask?.release(); maskFlat.release()
+        flatRgb8?.release(); simple?.release(); mask?.release(); maskFlat.release()
         cleanupRaw?.release(); crispMat?.release(); trimMask?.release()
         baseRetouch.close(); inkRetouch.close(); edgeComposer.close()
         ctx?.close(); composer.close()

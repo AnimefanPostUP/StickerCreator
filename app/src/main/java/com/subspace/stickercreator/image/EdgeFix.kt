@@ -2,6 +2,7 @@ package com.subspace.stickercreator.image
 
 import android.graphics.Bitmap
 import com.subspace.stickercreator.data.EdgeColor
+import com.subspace.stickercreator.data.EdgeMode
 import com.subspace.stickercreator.data.EdgeRemove
 import com.subspace.stickercreator.data.EdgeStyle
 import com.subspace.stickercreator.data.EditSettings
@@ -35,14 +36,25 @@ object EdgeFix {
         val z = zones(mask)
         // processed row by row (no image-sized Java arrays: export runs at full resolution)
         val out = img.clone()
-        if (!s.edgeOuter.remove) side(out, z.outside, s.edgeOuter, short, z.visible, bias)
-        if (!s.edgeInnerStyle.remove && Core.countNonZero(z.holes) > 0) side(out, z.holes, s.edgeInnerStyle, short, z.visible, bias)
+        val hasHoles = Core.countNonZero(z.holes) > 0
+        for ((zone, style) in listOf(z.outside to s.edgeOuter, z.holes to s.edgeInnerStyle)) {
+            if (zone === z.holes && !hasHoles) continue
+            when (style.effectiveMode) {
+                EdgeMode.ADD -> side(out, zone, style, short, z.visible, bias)
+                EdgeMode.REMOVE -> Unit // mask only
+                EdgeMode.FILTER -> {
+                    val a = fringe(img, mask, zone, style, short, bias)
+                    if (style.filterPaint) paintFringe(out, a, style) else unmixFringe(out, a)
+                    a.release()
+                }
+            }
+        }
         z.release()
         return out
     }
 
     /** Whether the edge fix makes pixels transparent (outer or inner side in remove mode). */
-    fun removes(s: EditSettings) = s.edgeFix && (s.edgeOuter.remove || s.edgeInnerStyle.remove)
+    fun removes(s: EditSettings) = s.edgeFix && (s.edgeOuter.changesMask || s.edgeInnerStyle.changesMask)
 
     /**
      * Remove mode: [mask] with the chosen pixels (light / dark / all, judged on [img]) along
@@ -52,10 +64,162 @@ object EdgeFix {
         val short = min(img.cols(), img.rows())
         val z = zones(mask)
         val out = mask.clone()
-        if (s.edgeOuter.remove) trim(out, img, z.outside, s.edgeOuter, short, bias)
-        if (s.edgeInnerStyle.remove && Core.countNonZero(z.holes) > 0) trim(out, img, z.holes, s.edgeInnerStyle, short, bias)
+        val hasHoles = Core.countNonZero(z.holes) > 0
+        for ((zone, style) in listOf(z.outside to s.edgeOuter, z.holes to s.edgeInnerStyle)) {
+            if (zone === z.holes && !hasHoles) continue
+            if (!style.changesMask) continue
+            if (style.effectiveMode == EdgeMode.REMOVE) trim(out, img, zone, style, short, bias)
+            else {
+                val a = fringe(img, mask, zone, style, short, bias)
+                fadeMask(out, a)
+                a.release()
+            }
+        }
         z.release()
         return out
+    }
+
+    /**
+     * Filter edge: how much of each pixel is white fringe (8UC1, 255 = all), 0 elsewhere.
+     * Fringe = light pixels within the band along [zero] (the transparent area of this side)
+     * that connect to it through light pixels only: the search stops at the first dark pixel,
+     * so lines are never eaten into. Partly light pixels (anti-aliased line edge) get a partial
+     * amount, so the line ends crisp.
+     */
+    private fun fringe(img: Mat, mask: Mat, zero: Mat, style: EdgeStyle, short: Int, bias: Mat?): Mat {
+        val w = img.cols()
+        val h = img.rows()
+        val widthPx = 0.5f + style.width * short * 0.006f
+        val hi = 0.9f - 0.35f * style.tolerance // this light and brighter = fully fringe
+        val lo = hi - 0.35f                      // darker than this = line (stops the search)
+        val gray = Mat()
+        Imgproc.cvtColor(img, gray, Imgproc.COLOR_RGB2GRAY)
+        val d8 = dist8(zero)
+        val maxD = ((widthPx * 2 + 1) * 8).coerceAtMost(254f)
+
+        // candidates: visible, light enough, inside the (locally painted) band
+        val cand = Mat.zeros(h, w, CvType.CV_8UC1)
+        val amount = Mat.zeros(h, w, CvType.CV_8UC1)
+        val g = ByteArray(w); val d = ByteArray(w); val m = ByteArray(w)
+        val c = ByteArray(w); val am = ByteArray(w)
+        val local = if (bias != null) FloatArray(w) else null
+        for (y in 0 until h) {
+            d8.get(y, 0, d)
+            mask.get(y, 0, m)
+            var any = false
+            for (x in 0 until w) if (m[x].toInt() != 0 && (d[x].toInt() and 0xFF) <= maxD) { any = true; break }
+            if (!any) continue
+            gray.get(y, 0, g)
+            if (local != null) bias!!.get(y, 0, local)
+            java.util.Arrays.fill(c, 0); java.util.Arrays.fill(am, 0)
+            for (x in 0 until w) {
+                if (m[x].toInt() == 0) continue
+                val di = d[x].toInt() and 0xFF
+                if (di > maxD) continue
+                val f = if (local != null) (1f + local[x]).coerceIn(0f, 2f) else 1f
+                if (f <= 0f || di / 8f > widthPx * f + 0.5f) continue
+                val lum = (g[x].toInt() and 0xFF) / 255f
+                if (lum <= lo) continue
+                c[x] = -1
+                am[x] = (smooth(lo, hi, lum) * style.strength * min(1f, f) * 255f).toInt().coerceIn(0, 255).toByte()
+            }
+            cand.put(y, 0, c)
+            amount.put(y, 0, am)
+        }
+        gray.release(); d8.release()
+
+        // only what connects to the transparent area through light pixels
+        val reach = Mat()
+        Core.bitwise_or(zero, cand, reach)
+        val labels = Mat()
+        val n = Imgproc.connectedComponents(reach, labels, 4, CvType.CV_32S)
+        reach.release()
+        val hit = BooleanArray(n)
+        val li = IntArray(w); val zb = ByteArray(w)
+        for (y in 0 until h) {
+            zero.get(y, 0, zb)
+            var any = false
+            for (x in 0 until w) if (zb[x].toInt() != 0) { any = true; break }
+            if (!any) continue
+            labels.get(y, 0, li)
+            for (x in 0 until w) if (zb[x].toInt() != 0) hit[li[x]] = true
+        }
+        hit[0] = false
+        for (y in 0 until h) {
+            cand.get(y, 0, c)
+            var any = false
+            for (x in 0 until w) if (c[x].toInt() != 0) { any = true; break }
+            if (!any) continue
+            labels.get(y, 0, li)
+            amount.get(y, 0, am)
+            for (x in 0 until w) if (c[x].toInt() == 0 || !hit[li[x]]) am[x] = 0
+            amount.put(y, 0, am)
+        }
+        labels.release(); cand.release()
+        return amount
+    }
+
+    /** Filter edge (remove): mask *= 1 - amount. */
+    private fun fadeMask(mask: Mat, amount: Mat) {
+        val inv = Mat()
+        Core.bitwise_not(amount, inv)
+        Core.multiply(mask, inv, mask, 1.0 / 255.0)
+        inv.release()
+    }
+
+    /**
+     * Filter edge (remove), colors: a partly white pixel (line edge blended with paper) becomes
+     * the line color, so what remains of it (partly transparent) shows no white / gray halo.
+     */
+    private fun unmixFringe(img: Mat, amount: Mat) {
+        val w = img.cols()
+        val h = img.rows()
+        val px = ByteArray(w * 3); val am = ByteArray(w)
+        for (y in 0 until h) {
+            amount.get(y, 0, am)
+            var any = false
+            for (x in 0 until w) if (am[x].toInt() != 0) { any = true; break }
+            if (!any) continue
+            img.get(y, 0, px)
+            for (x in 0 until w) {
+                val a = (am[x].toInt() and 0xFF) / 255f
+                if (a <= 0f || a >= 0.98f) continue
+                for (ch in 0 until 3) {
+                    val v = (px[x * 3 + ch].toInt() and 0xFF).toFloat()
+                    px[x * 3 + ch] = ((v - a * 255f) / (1f - a)).toInt().coerceIn(0, 255).toByte()
+                }
+            }
+            img.put(y, 0, px)
+        }
+    }
+
+    /** Filter edge (paint): the white fringe takes the edge color, the line is not touched. */
+    private fun paintFringe(img: Mat, amount: Mat, style: EdgeStyle) {
+        val c = when (style.color) {
+            EdgeColor.WHITE -> 0xFFFFFFFF.toInt()
+            EdgeColor.CUSTOM -> style.colorArgb
+            else -> 0xFF000000.toInt()
+        }
+        val t = floatArrayOf(((c shr 16) and 0xFF).toFloat(), ((c shr 8) and 0xFF).toFloat(), (c and 0xFF).toFloat())
+        val w = img.cols()
+        val h = img.rows()
+        val px = ByteArray(w * 3); val am = ByteArray(w)
+        for (y in 0 until h) {
+            amount.get(y, 0, am)
+            var any = false
+            for (x in 0 until w) if (am[x].toInt() != 0) { any = true; break }
+            if (!any) continue
+            img.get(y, 0, px)
+            for (x in 0 until w) {
+                val a = (am[x].toInt() and 0xFF) / 255f
+                if (a <= 0f) continue
+                for (ch in 0 until 3) {
+                    val v = (px[x * 3 + ch].toInt() and 0xFF).toFloat()
+                    px[x * 3 + ch] = (v + (t[ch] - v) * a).toInt().coerceIn(0, 255).toByte()
+                }
+            }
+            img.put(y, 0, px)
+        }
     }
 
     private class Zones(val outside: Mat, val holes: Mat, val visible: Mat) {

@@ -17,13 +17,14 @@ import kotlin.math.roundToInt
 
 /**
  * Replays the selection operations on top of a base mask (automatic cutout, or everything).
- * The mask after every operation is cached, so adding a stroke, undo and redo only recompute
- * the operations after the first one that changed.
+ * The masks after the most recent [maxStates] operations are cached, so adding a stroke, undo
+ * and redo usually only recompute the operations after the first one that changed (further
+ * back: replayed from the nearest cached state). Export uses 1 (one-shot, low memory).
  */
-class MaskComposer : AutoCloseable {
+class MaskComposer(private val maxStates: Int = 24) : AutoCloseable {
     private var baseKey: Any? = null
     private var base: Mat? = null
-    private val cache = ArrayList<Pair<SelectionOp, Mat>>()
+    private val cache = StepCache<SelectionOp>(maxStates)
 
     /** @return binary 8UC1 mask, owned by the composer (do not release). */
     fun compose(
@@ -40,14 +41,11 @@ class MaskComposer : AutoCloseable {
             base = if (autoBase) ctx.auto.clone() else Mat(ctx.h, ctx.w, CvType.CV_8UC1, Scalar(255.0))
             baseKey = bk
         }
-        var k = 0
-        while (k < cache.size && k < ops.size && cache[k].first == ops[k]) k++
-        while (cache.size > k) cache.removeAt(cache.size - 1).second.release()
-
-        var cur = if (k == 0) base!! else cache[k - 1].second
-        for (i in k until ops.size) {
+        val (start, from) = cache.resume(ops)
+        var cur = from ?: base!!
+        for (i in start until ops.size) {
             val next = apply(ctxFor(ops[i]), cur, ops[i])
-            cache += ops[i] to next
+            cache.put(i, ops[i], next)
             cur = next
         }
         return cur
@@ -97,10 +95,7 @@ class MaskComposer : AutoCloseable {
         return ctx.brushCleanup(cur, stroke).also { stroke.release() }
     }
 
-    private fun clearCache() {
-        cache.forEach { it.second.release() }
-        cache.clear()
-    }
+    private fun clearCache() = cache.clear()
 
     override fun close() {
         clearCache()

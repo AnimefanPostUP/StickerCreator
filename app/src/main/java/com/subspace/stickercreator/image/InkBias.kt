@@ -20,22 +20,20 @@ import kotlin.math.roundToInt
  * the ink threshold per pixel (+ = stronger: more counts as ink, - = weaker). Like the selection,
  * the map after every step is cached, so a new stroke or undo only recomputes the steps after it.
  */
-class InkBiasComposer : AutoCloseable {
+class InkBiasComposer(maxStates: Int = 8) : AutoCloseable {
     private var ctxKey: Any? = null
-    private val cache = ArrayList<Pair<InkOp, Mat>>()
+    private val cache = StepCache<InkOp>(maxStates)
 
     /** @return the bias map (owned by the composer), or null when there are no steps. */
     fun compose(ctx: Segmentation.Context, key: Any, ops: List<InkOp>): Mat? {
         // tap / line regions depend on the segmentation context
         if (key != ctxKey) { clearCache(); ctxKey = key }
-        var k = 0
-        while (k < cache.size && k < ops.size && cache[k].first == ops[k]) k++
-        while (cache.size > k) cache.removeAt(cache.size - 1).second.release()
+        val (start, from) = cache.resume(ops)
         if (ops.isEmpty()) return null
-        var cur: Mat? = if (k == 0) null else cache[k - 1].second
-        for (i in k until ops.size) {
+        var cur: Mat? = from
+        for (i in start until ops.size) {
             val next = apply(ctx, cur, ops[i])
-            cache += ops[i] to next
+            cache.put(i, ops[i], next)
             cur = next
         }
         return cur
@@ -121,10 +119,7 @@ class InkBiasComposer : AutoCloseable {
         return out
     }
 
-    private fun clearCache() {
-        cache.forEach { it.second.release() }
-        cache.clear()
-    }
+    private fun clearCache() = cache.clear()
 
     override fun close() = clearCache()
 
