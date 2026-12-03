@@ -21,8 +21,15 @@ class StickerShader {
 
     val shader = RuntimeShader(AGSL)
 
-    fun bind(layers: PreparedLayers, s: EditSettings, maskView: Boolean = false) {
+    fun bind(layers: PreparedLayers, s: EditSettings, maskView: Boolean = false, inkView: Boolean = false) {
         shader.setFloatUniform("maskView", if (maskView) 1f else 0f)
+        // local ink sensitivity map (any same-size bitmap when there is none; it is not read then)
+        shader.setInputShader("biasTex", BitmapShader(layers.inkBias ?: layers.mask, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
+        shader.setFloatUniform("hasBias", if (layers.inkBias != null) 1f else 0f)
+        shader.setFloatUniform("biasRange", InkBiasComposer.RANGE)
+        shader.setFloatUniform("inkView", if (inkView && layers.inkBias != null) 1f else 0f)
+        shader.setFloatUniform("crisp", if (s.crispInk) 1f else 0f)
+        shader.setFloatUniform("inkAdjust", if (s.inkFromEdited) 1f else 0f)
         shader.setFloatUniform("stripeWidth", maxOf(4f, minOf(layers.base.width, layers.base.height) / 90f))
         shader.setInputShader("image", BitmapShader(layers.base, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
         shader.setInputShader("inkTex", BitmapShader(layers.ink, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
@@ -52,6 +59,12 @@ uniform shader image;
 uniform shader inkTex;
 uniform shader maskTex;
 uniform shader borderTex;
+uniform shader biasTex;
+uniform float hasBias;
+uniform float biasRange;
+uniform float inkView;
+uniform float crisp;
+uniform float inkAdjust;
 
 uniform int mode;
 uniform float exposure;
@@ -107,10 +120,37 @@ float3 adjust(float3 c) {
     return clamp(c, 0.0, 1.0);
 }
 
-/** 0 = paper, 1 = ink: soft threshold of the (smoothed, adjusted) luminance. */
+/** Luminance of the ink source (with the tone / color edits, if the ink follows them). */
+float inkLum(float2 p) {
+    float3 c = float3(inkTex.eval(p).rgb);
+    if (inkAdjust > 0.5) c = adjust(c);
+    return dot(c, LUMA);
+}
+
+/** -1..1 painted ink sensitivity (+ = stronger). */
+float bias(float2 p) {
+    return hasBias > 0.5 ? (float(biasTex.eval(p).r) * 255.0 - 127.5) / 127.5 : 0.0;
+}
+
+/** Ink threshold here: the global one, moved by the painted sensitivity. */
+float inkThr(float2 p) {
+    return clamp(inkThreshold + bias(p) * biasRange, 0.01, 0.99);
+}
+
+/**
+ * 0 = paper, 1 = ink: soft threshold of the (smoothed) luminance. Crisp: the transition width
+ * follows the local gradient, so every edge is ~1.5 px wide no matter how blurry the photo is.
+ */
 float inkAmount(float2 p) {
-    float li = dot(adjust(float3(inkTex.eval(p).rgb)), LUMA);
-    return 1.0 - smoothstep(inkThreshold - inkSoftness, inkThreshold + inkSoftness, li);
+    float li = inkLum(p);
+    float t = inkThr(p);
+    float w = inkSoftness;
+    if (crisp > 0.5) {
+        float gx = inkLum(p + float2(1.0, 0.0)) - inkLum(p - float2(1.0, 0.0));
+        float gy = inkLum(p + float2(0.0, 1.0)) - inkLum(p - float2(0.0, 1.0));
+        w = max(0.375 * length(float2(gx, gy)), 0.002);
+    }
+    return 1.0 - smoothstep(t - w, t + w, li);
 }
 
 half4 main(float2 p) {
@@ -127,7 +167,8 @@ half4 main(float2 p) {
         float sat = (mx - mn) / max(mx, 1e-4);
         float paper = smoothstep(0.75, 0.92, li) * (1.0 - smoothstep(0.08, 0.22, sat));
         c = mix(c, float3(1.0), paper);
-        float ink = 1.0 - smoothstep(inkThreshold - inkSoftness, inkThreshold + inkSoftness, li);
+        float t = inkThr(p);
+        float ink = crisp > 0.5 ? inkAmount(p) : 1.0 - smoothstep(t - inkSoftness, t + inkSoftness, li);
         c = mix(c, float3(inkColor.rgb), ink);
     } else if (mode == 2) {
         // Line art: soft threshold of a pre-blurred image -> smooth anti-aliased curves.
@@ -135,11 +176,21 @@ half4 main(float2 p) {
         c = mix(float3(1.0), float3(inkColor.rgb), ink);
         alpha *= mix(1.0, ink, paperTransparent);
     }
-    if (inkOverlay > 0.0) {
+    if (crisp > 0.5 && mode == 0) {
+        // Crisp black lines: the ink drawn opaque with a sharp edge (the halo was removed on the CPU).
+        c = mix(c, float3(inkColor.rgb), inkAmount(p));
+    } else if (inkOverlay > 0.0) {
         // Ink overlay: the smooth line-art layer multiplied onto the colors (crisp outlines,
         // colors untouched where there is no ink).
         float3 layer = mix(float3(1.0), float3(inkColor.rgb), inkAmount(p));
         c *= mix(float3(1.0), layer, inkOverlay);
+    }
+
+    if (inkView > 0.5) {
+        // Ink painting view: green = stronger, magenta = weaker.
+        float bv = bias(p);
+        float3 tintC = bv > 0.0 ? float3(0.0, 0.75, 0.3) : float3(0.85, 0.1, 0.65);
+        c = mix(c, tintC, min(abs(bv), 1.0) * 0.55);
     }
 
     if (maskView > 0.5) {

@@ -158,6 +158,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.subspace.stickercreator.data.BrushKind
 import com.subspace.stickercreator.data.EditSettings
+import com.subspace.stickercreator.data.InkMode
+import com.subspace.stickercreator.data.InkOp
+import androidx.compose.material.icons.filled.LayersClear
 import com.subspace.stickercreator.data.RenderMode
 import com.subspace.stickercreator.data.SelectMode
 import com.subspace.stickercreator.data.SelectTool
@@ -182,6 +185,18 @@ private val TAB_ICONS = listOf(
     Icons.Filled.Draw, Icons.Filled.ContentCut, Icons.Filled.BorderOuter, Icons.Filled.Bookmarks,
 )
 private const val SELECT_TAB = 0
+private const val INK_TAB = 4
+
+/** Ink tab: local sensitivity painting (same shape tools as the selection). */
+private class InkPaintState {
+    /** Paint tools open (instead of the ink settings). */
+    var active by mutableStateOf(false)
+    val tools = ToolState().apply { tool = SelectTool.BRUSH; radius = 0.03f }
+    var mode by mutableStateOf(InkMode.STRONGER)
+    var strength by mutableFloatStateOf(0.5f)
+    var softness by mutableFloatStateOf(0.6f)
+    var show by mutableStateOf(true)
+}
 
 /** Selection tool configuration (UI state, shared by all tools). */
 private class ToolState {
@@ -223,6 +238,9 @@ fun EditorScreen(
     var savePresetDialog by remember { mutableStateOf(false) }
     var saveDialog by remember { mutableStateOf(false) }
     val tools = remember { ToolState() }
+    val inkPaint = remember { InkPaintState() }
+    val inkActive = tab == INK_TAB && inkPaint.active
+    LaunchedEffect(inkActive && inkPaint.show) { vm.setInkView(inkActive && inkPaint.show) }
     val zoom = remember { ZoomState() }
     var background by remember { mutableStateOf(PreviewBackground.CHECKER_LIGHT) }
     var compare by remember { mutableStateOf(false) }
@@ -266,8 +284,15 @@ fun EditorScreen(
         Column(Modifier.fillMaxSize().padding(pad)) {
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 EditorCanvas(
-                    ui, zoom, tools, toolActive = tab == SELECT_TAB, background = background,
-                    compare = compare, onOp = vm::addOp,
+                    ui, zoom, if (inkActive) inkPaint.tools else tools,
+                    toolActive = tab == SELECT_TAB || inkActive, background = background,
+                    compare = compare,
+                    strokeColor = if (inkActive) inkPaint.mode.color else null,
+                    showTapMarker = tab == SELECT_TAB,
+                    onOp = { op ->
+                        if (inkActive) vm.addInkOp(InkOp(op, inkPaint.mode, inkPaint.strength, inkPaint.softness))
+                        else vm.addOp(op)
+                    },
                 )
                 CanvasButtons(
                     zoom = zoom, background = background, onBackground = { background = it },
@@ -356,23 +381,7 @@ fun EditorScreen(
                             fontSize = 10.sp, lineHeight = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    4 -> {
-                        CompactSlider("Ink threshold", s.inkThreshold, 0.05f..0.95f, DEFAULTS.inkThreshold, { v -> set { copy(inkThreshold = v) } }, commit, icon = Icons.Filled.Tonality, track = Tracks.Threshold)
-                        CompactSlider("Edge softness", s.inkSoftness, 0.005f..0.3f, DEFAULTS.inkSoftness, { v -> set { copy(inkSoftness = v) } }, commit, icon = Icons.Filled.BlurOn, track = Tracks.Softness)
-                        CompactSlider("Line smoothing", s.lineSmoothing, 0f..1f, DEFAULTS.lineSmoothing, { v -> set { copy(lineSmoothing = v) } }, commit, icon = Icons.Filled.ShowChart, track = Tracks.Smoothing)
-                        SectionDivider()
-                        CompactSlider("Ink overlay", s.inkOverlay, 0f..1f, DEFAULTS.inkOverlay, { v -> set { copy(inkOverlay = v) } }, commit, icon = Icons.Filled.Layers, track = Tracks.Overlay)
-                        Text(
-                            "Ink overlay (Color / High contrast): the smooth line-art ink is multiplied onto the " +
-                                "colors – crisp, dark outlines, colors stay. Uses threshold, softness, smoothing and ink color.",
-                            fontSize = 10.sp, lineHeight = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        SectionDivider()
-                        CompactToggle("Line art: transparent paper", s.lineArtTransparentPaper) { v ->
-                            vm.edit { it.copy(settings = it.settings.copy(lineArtTransparentPaper = v)) }
-                        }
-                        ColorRow("Ink color", s.inkColorArgb, INK_COLORS) { c -> vm.edit { it.copy(settings = it.settings.copy(inkColorArgb = c)) } }
-                    }
+                    INK_TAB -> InkTab(ui, inkPaint, vm, set, commit)
                     5 -> {
                         Text(
                             "Mask defaults: used by the automatic cutout and by selection steps without their own " +
@@ -494,29 +503,46 @@ fun EditorScreen(
 
     if (saveDialog) {
         val prefs = remember { ctx.getSharedPreferences("export", Context.MODE_PRIVATE) }
+        // the choice is remembered as soon as it is made (also when the dialog is cancelled)
         var width by remember { mutableIntStateOf(prefs.getInt("width", 1024)) } // 0 = original
+        var square by remember { mutableStateOf(prefs.getBoolean("square", false)) }
+        fun pickWidth(w: Int) { width = w; prefs.edit().putInt("width", w).apply() }
         AlertDialog(
             onDismissRequest = { saveDialog = false },
             title = { Text("Save sticker") },
             text = {
                 Column {
-                    Text("Width (height follows the shape)", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    CompactToggle("Square 1:1 (fitted, transparent fill)", square) { v ->
+                        square = v
+                        prefs.edit().putBoolean("square", v).apply()
+                    }
+                    Text(
+                        if (square) "Size per side" else "Width (height follows the shape)",
+                        fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
                     for (w in listOf(512, 1024, 2048, 4096, 0)) {
                         Row(
-                            Modifier.fillMaxWidth().clickable { width = w }.padding(vertical = 2.dp),
+                            Modifier.fillMaxWidth().clickable { pickWidth(w) }.padding(vertical = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            RadioButton(selected = width == w, onClick = { width = w })
-                            Text(if (w == 0) "Original (as rendered)" else "$w px")
+                            RadioButton(selected = width == w, onClick = { pickWidth(w) })
+                            Text(
+                                when {
+                                    w == 0 -> "Original (as rendered)"
+                                    square -> "$w × $w px"
+                                    else -> "$w px"
+                                },
+                            )
                         }
                     }
                 }
             },
             confirmButton = {
                 TextButton(onClick = {
-                    prefs.edit().putInt("width", width).apply()
+                    prefs.edit().putInt("width", width).putBoolean("square", square).apply()
                     saveDialog = false
-                    vm.export(width.takeIf { it > 0 })
+                    vm.export(width.takeIf { it > 0 }, square)
                 }) { Text("Save PNG") }
             },
             dismissButton = { TextButton(onClick = { saveDialog = false }) { Text("Cancel") } },
@@ -535,6 +561,122 @@ fun EditorScreen(
             dismissButton = { TextButton(onClick = { savePresetDialog = false }) { Text("Cancel") } },
         )
     }
+}
+
+/** Ink tab: settings, or the local sensitivity paint tools. */
+@Composable
+private fun InkTab(
+    ui: EditorViewModel.Ui,
+    ink: InkPaintState,
+    vm: EditorViewModel,
+    set: (EditSettings.() -> EditSettings) -> Unit,
+    commit: () -> Unit,
+) {
+    val s = ui.doc.settings
+    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().height(32.dp)) {
+        val painted = ui.doc.inkOps.size
+        listOf("Settings", "Paint strength" + if (painted > 0) " ($painted)" else "").forEachIndexed { i, label ->
+            SegmentedButton(
+                selected = ink.active == (i == 1),
+                onClick = { ink.active = i == 1; ink.tools.polygon.clear() },
+                shape = SegmentedButtonDefaults.itemShape(i, 2),
+                icon = {},
+            ) { Text(label, maxLines = 1, fontSize = 12.sp) }
+        }
+    }
+    Spacer(Modifier.height(2.dp))
+    if (ink.active) {
+        InkPaintPanel(ui, ink, vm)
+        return
+    }
+    CompactSlider("Ink threshold", s.inkThreshold, 0.05f..0.95f, DEFAULTS.inkThreshold, { v -> set { copy(inkThreshold = v) } }, commit, icon = Icons.Filled.Tonality, track = Tracks.Threshold)
+    CompactSlider("Edge softness", s.inkSoftness, 0.005f..0.3f, DEFAULTS.inkSoftness, { v -> set { copy(inkSoftness = v) } }, commit, icon = Icons.Filled.BlurOn, track = Tracks.Softness)
+    CompactSlider("Line smoothing", s.lineSmoothing, 0f..1f, DEFAULTS.lineSmoothing, { v -> set { copy(lineSmoothing = v) } }, commit, icon = Icons.Filled.ShowChart, track = Tracks.Smoothing)
+    SectionDivider()
+    CompactToggle("Crisp black lines (no blur)", s.crispInk) { v ->
+        vm.edit { it.copy(settings = it.settings.copy(crispInk = v)) }
+    }
+    CompactToggle("Ink follows color edits", s.inkFromEdited) { v ->
+        vm.edit { it.copy(settings = it.settings.copy(inkFromEdited = v)) }
+    }
+    Text(
+        "Crisp: lines are taken as sharp black ink: razor edge, and the blurry dark fringe around them is " +
+            "filled with the neighboring colors (edge softness is not used). Ink follows color edits: ink is " +
+            "detected on the edited image (tone, color, detail); off = on the unedited photo.",
+        fontSize = 10.sp, lineHeight = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    SectionDivider()
+    CompactSlider("Ink overlay", s.inkOverlay, 0f..1f, DEFAULTS.inkOverlay, { v -> set { copy(inkOverlay = v) } }, commit, icon = Icons.Filled.Layers, track = Tracks.Overlay)
+    Text(
+        "Ink overlay (Color / High contrast): the smooth line-art ink is multiplied onto the " +
+            "colors: crisp, dark outlines, colors stay. Uses threshold, softness, smoothing and ink color.",
+        fontSize = 10.sp, lineHeight = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    SectionDivider()
+    CompactToggle("Line art: transparent paper", s.lineArtTransparentPaper) { v ->
+        vm.edit { it.copy(settings = it.settings.copy(lineArtTransparentPaper = v)) }
+    }
+    ColorRow("Ink color", s.inkColorArgb, INK_COLORS) { c -> vm.edit { it.copy(settings = it.settings.copy(inkColorArgb = c)) } }
+}
+
+/** Paint where lines should count as ink more (stronger) or less (weaker). */
+@Composable
+private fun InkPaintPanel(ui: EditorViewModel.Ui, ink: InkPaintState, vm: EditorViewModel) {
+    val tools = ink.tools
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        InkMode.entries.forEach { m -> ToolButton(m.icon, m.label, ink.mode == m, m.color) { ink.mode = m } }
+        Box(Modifier.padding(horizontal = 4.dp).width(1.dp).height(32.dp).background(MaterialTheme.colorScheme.outlineVariant))
+        SelectTool.entries.filter { it.isPointerTool }.forEach { t ->
+            ToolButton(t.icon, t.label, tools.tool == t) {
+                tools.tool = t
+                tools.polygon.clear()
+            }
+        }
+        Spacer(Modifier.weight(1f).widthIn(min = 2.dp))
+        ResetSelectionButton(ui.doc.inkOps.size, vm::clearInkOps)
+    }
+    SectionDivider()
+    when (tools.tool) {
+        SelectTool.BRUSH -> {
+            Row(Modifier.fillMaxWidth()) {
+                for (k in listOf(BrushKind.PAINT, BrushKind.ELEMENT)) {
+                    ToolButton(k.icon, if (k == BrushKind.ELEMENT) "Lines" else "Soft", tools.brush == k) { tools.brush = k }
+                }
+            }
+            CompactSlider("Brush size", tools.radius * 100f, 0.3f..10f, 3f, { tools.radius = it / 100f }, {}, "%.1f", icon = Icons.Filled.LineWeight, track = Tracks.Width)
+        }
+        SelectTool.LASSO, SelectTool.POLYGON -> {
+            CompactToggle("Smart: only the drawing inside", tools.smart) { tools.smart = it }
+            if (tools.tool == SelectTool.POLYGON && tools.polygon.isNotEmpty()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            if (tools.polygon.size >= 3) vm.addInkOp(InkOp(tools.op(tools.polygon.toList()), ink.mode, ink.strength, ink.softness))
+                            tools.polygon.clear()
+                        },
+                        enabled = tools.polygon.size >= 3, modifier = Modifier.height(34.dp),
+                    ) { Text("Close shape", fontSize = 12.sp) }
+                    TextButton(onClick = { tools.polygon.clear() }, modifier = Modifier.height(34.dp)) { Text("Cancel", fontSize = 12.sp) }
+                }
+            }
+        }
+        SelectTool.AUTO, SelectTool.CLEANUP -> Unit
+    }
+    CompactSlider("Strength", ink.strength, 0.05f..1f, 0.5f, { ink.strength = it }, {}, icon = Icons.Filled.Tonality, track = Tracks.Threshold)
+    CompactSlider("Softness", ink.softness, 0f..1f, 0.6f, { ink.softness = it }, {}, icon = Icons.Filled.BlurOn, track = Tracks.Softness)
+    Text(
+        when (ink.mode) {
+            InkMode.STRONGER -> "Stronger: faint or gray lines there become ink (green)."
+            InkMode.WEAKER -> "Weaker: shadows, smudges or dark colors there stop counting as ink (magenta)."
+            InkMode.RESET -> "Reset: back to the normal ink threshold where you paint."
+        } + when (tools.tool) {
+            SelectTool.AUTO -> " Tap a drawing to affect it whole."
+            SelectTool.BRUSH -> if (tools.brush == BrushKind.ELEMENT) " Lines: whole strokes touched by the brush." else " Soft brush; two fingers pan and zoom."
+            else -> ""
+        },
+        fontSize = 10.sp, lineHeight = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    CompactToggle("Show painted areas", ink.show) { ink.show = it }
 }
 
 @Composable
@@ -667,6 +809,8 @@ private fun EditorCanvas(
     toolActive: Boolean,
     background: PreviewBackground,
     compare: Boolean,
+    strokeColor: Color? = null,
+    showTapMarker: Boolean = true,
     onOp: (SelectionOp) -> Unit,
 ) {
     var size by remember { mutableStateOf(IntSize.Zero) }
@@ -677,7 +821,7 @@ private fun EditorCanvas(
     val phase by stripePhase(background == PreviewBackground.STRIPES)
     val closeRadiusPx = 28f * LocalDensity.current.density
     fun display(): Rect = zoom.display(fitRect(size, ui.imageW, ui.imageH))
-    val modeColor = when (tools.mode) {
+    val modeColor = strokeColor ?: when (tools.mode) {
         SelectMode.NEW -> Color(0xFF2962FF)
         SelectMode.ADD -> Color(0xFF00C853)
         SelectMode.SUBTRACT -> Color(0xFFFF1744)
@@ -742,7 +886,7 @@ private fun EditorCanvas(
         drawToolOverlay(d, tools, modeColor, ui.imageW, ui.imageH)
         // "+" on the last tap, while its sensitivity can be adjusted
         val last = ui.doc.ops.lastOrNull()
-        if (toolActive && last?.tool == SelectTool.AUTO && last.points.size >= 2) {
+        if (toolActive && showTapMarker && last?.tool == SelectTool.AUTO && last.points.size >= 2) {
             val c = d.fromNormalized(Offset(last.points[0], last.points[1]))
             val a = 11f * density
             for ((col, wdt) in listOf(Color.White to 5f * density, modeColor to 2.5f * density)) {
@@ -880,6 +1024,20 @@ private val SelectMode.tint: Color
         SelectMode.NEW -> Color(0xFF2962FF)
         SelectMode.ADD -> Color(0xFF00A844)
         SelectMode.SUBTRACT -> Color(0xFFE0102E)
+    }
+
+private val InkMode.icon: ImageVector
+    get() = when (this) {
+        InkMode.STRONGER -> Icons.Filled.AddCircleOutline
+        InkMode.WEAKER -> Icons.Filled.RemoveCircleOutline
+        InkMode.RESET -> Icons.Filled.LayersClear
+    }
+
+private val InkMode.color: Color
+    get() = when (this) {
+        InkMode.STRONGER -> Color(0xFF00A844)
+        InkMode.WEAKER -> Color(0xFFD81B9A)
+        InkMode.RESET -> Color(0xFF757575)
     }
 
 private val SelectTool.icon: ImageVector

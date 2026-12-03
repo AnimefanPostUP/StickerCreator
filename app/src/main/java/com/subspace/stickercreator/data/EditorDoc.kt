@@ -81,9 +81,29 @@ data class SelectionOp(
         gapClose ?: if (tool == SelectTool.CLEANUP || isCleanupBrush) maxOf(global, 0.45f) else global
 }
 
+/** What an ink-sensitivity stroke does to the ink threshold where it is painted. */
+@Serializable
+enum class InkMode(val label: String) { STRONGER("Stronger"), WEAKER("Weaker"), RESET("Reset") }
+
+/**
+ * One local ink-sensitivity step: the [shape] (tap / lasso / polygon / brush, same tools as the
+ * selection; its mode is not used) raises or lowers the ink threshold there, with soft edges.
+ */
+@Serializable
+data class InkOp(
+    val shape: SelectionOp,
+    val mode: InkMode,
+    /** 0..1: how much the threshold moves (1 = the full range). */
+    val strength: Float = 0.5f,
+    /** 0..1: edge feathering (brush: relative to its size). */
+    val softness: Float = 0.6f,
+)
+
 /** Complete, serializable editor state; the undo/redo history is a list of these. */
 @Serializable
 data class EditorDoc(
     val settings: EditSettings = EditSettings(),
     val ops: List<SelectionOp> = emptyList(),
+    /** Local ink sensitivity painting (Ink tab), applied in order. */
+    val inkOps: List<InkOp> = emptyList(),
 )

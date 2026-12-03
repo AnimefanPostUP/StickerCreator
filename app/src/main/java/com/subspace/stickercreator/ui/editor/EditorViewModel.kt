@@ -16,6 +16,7 @@ import com.subspace.stickercreator.data.Preset
 import com.subspace.stickercreator.data.PresetRepository
 import com.subspace.stickercreator.data.SelectMode
 import com.subspace.stickercreator.data.SelectionOp
+import com.subspace.stickercreator.data.InkOp
 import com.subspace.stickercreator.data.WorkFiles
 import com.subspace.stickercreator.image.BitmapIO
 import com.subspace.stickercreator.image.GpuRenderer
@@ -37,6 +38,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlin.math.min
 
 class EditorViewModel(app: Application) : AndroidViewModel(app) {
@@ -62,6 +64,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val canUndo: Boolean = false,
         val canRedo: Boolean = false,
         val maskView: Boolean = false,
+        /** Tint the painted ink sensitivity (while the ink paint tools are open). */
+        val inkView: Boolean = false,
         /** Unprocessed source at preview size (for the before/after compare bar). */
         val original: Bitmap? = null,
     )
@@ -148,7 +152,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val bmp = runCatching {
             mutex.withLock {
                 val layers = p.prepare(state.doc)
-                renderer.render(layers, state.doc.settings, state.maskView)
+                renderer.render(layers, state.doc.settings, state.maskView, state.inkView)
             }
         }
         _ui.update {
@@ -226,6 +230,16 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearSelection() = edit { it.copy(ops = emptyList()) }
 
+    fun addInkOp(op: InkOp) = edit { d -> d.copy(inkOps = d.inkOps + op) }
+
+    fun clearInkOps() = edit { it.copy(inkOps = emptyList()) }
+
+    fun setInkView(on: Boolean) {
+        if (_ui.value.inkView == on) return
+        _ui.update { it.copy(inkView = on) }
+        requestRender()
+    }
+
     fun setMaskView(on: Boolean) {
         _ui.update { it.copy(maskView = on) }
         requestRender()
@@ -268,8 +282,10 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * Re-runs the whole pipeline at full resolution and saves a transparent PNG to the gallery.
      * @param width target width in px (height follows the aspect ratio); null = as rendered
+     * @param square 1:1 image: the sticker is fitted centered into a transparent square and
+     *   [width] is its side length (null = the longer side as rendered)
      */
-    fun export(width: Int? = null) {
+    fun export(width: Int? = null, square: Boolean = false) {
         val dir = projectDir ?: return
         if (_ui.value.exporting) return
         _ui.update { it.copy(exporting = true, exportProgress = 0f, exportStep = "Loading full-resolution image…", exportResult = null) }
@@ -280,7 +296,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             fun step(p: Float, s: String) = _ui.update { it.copy(exportProgress = p, exportStep = s) }
             var size = 0 to 0
             val result = runCatching {
-                Log.i(EXPORT_TAG, "export ${dir.name}, width=$width, ops=${doc.ops.size}")
+                Log.i(EXPORT_TAG, "export ${dir.name}, width=$width, square=$square, ops=${doc.ops.size}, ink ops=${doc.inkOps.size}")
                 val full = BitmapIO.decode(File(dir, Project.SOURCE), StickerPipeline.EXPORT_MAX)
                 Log.i(EXPORT_TAG, "source ${full.width}x${full.height} (${ms()} ms)")
                 step(0.1f, "Cutting out and applying edits (${full.width} × ${full.height})…")
@@ -294,11 +310,16 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 step(0.85f, "Trimming and scaling…")
                 val trimmed = trimTransparent(out, padding = 8)
                 Log.i(EXPORT_TAG, "trimmed ${trimmed.width}x${trimmed.height}")
-                val sized = if (width == null || width == trimmed.width) trimmed else scaleToWidth(trimmed, width)
+                val sized = when {
+                    square -> fitSquare(trimmed, width ?: max(trimmed.width, trimmed.height))
+                    width == null || width == trimmed.width -> trimmed
+                    else -> scaleTo(trimmed, width, max(1, (trimmed.height.toLong() * width / trimmed.width).toInt()))
+                }
                 size = sized.width to sized.height
                 step(0.93f, "Saving PNG…")
                 val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                BitmapIO.exportPngToGallery(getApplication(), sized, "sticker_${stamp}${width?.let { "_$it" } ?: ""}")
+                val suffix = if (square) "_${sized.width}sq" else width?.let { "_$it" } ?: ""
+                BitmapIO.exportPngToGallery(getApplication(), sized, "sticker_$stamp$suffix")
             }
             result.onSuccess { Log.i(EXPORT_TAG, "saved $it (${ms()} ms)") }
                 .onFailure { Log.e(EXPORT_TAG, "export failed after ${ms()} ms", it) }
@@ -316,9 +337,19 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Scales to [width] px (aspect kept); area averaging when shrinking, cubic when enlarging. */
-    private fun scaleToWidth(bmp: Bitmap, width: Int): Bitmap {
-        val height = max(1, (bmp.height.toLong() * width / bmp.width).toInt())
+    /** Fits [bmp] (aspect kept) centered into a transparent [side] × [side] square. */
+    private fun fitSquare(bmp: Bitmap, side: Int): Bitmap {
+        val f = side.toDouble() / max(bmp.width, bmp.height)
+        val w = max(1, (bmp.width * f).roundToInt()).coerceAtMost(side)
+        val h = max(1, (bmp.height * f).roundToInt()).coerceAtMost(side)
+        val scaled = if (w == bmp.width && h == bmp.height) bmp else scaleTo(bmp, w, h)
+        val out = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888)
+        android.graphics.Canvas(out).drawBitmap(scaled, ((side - w) / 2).toFloat(), ((side - h) / 2).toFloat(), null)
+        return out
+    }
+
+    /** Scales to [width] × [height]; area averaging when shrinking, cubic when enlarging. */
+    private fun scaleTo(bmp: Bitmap, width: Int, height: Int): Bitmap {
         val src = Mat()
         Utils.bitmapToMat(bmp, src) // premultiplied RGBA: correct for resampling
         val dst = Mat()

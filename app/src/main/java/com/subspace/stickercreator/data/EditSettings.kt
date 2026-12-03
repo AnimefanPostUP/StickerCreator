@@ -56,6 +56,14 @@ data class EditSettings(
     val inkColorArgb: Int = 0xFF000000.toInt(),
     /** Color / high contrast: the line-art ink layer multiplied onto the colors (0..1). */
     val inkOverlay: Float = 0f,
+    /**
+     * Expect crisp black lines: ink gets a sharp ~1 px anti-aliased edge regardless of photo blur,
+     * the blurry dark halo around lines is replaced by the neighboring colors, and in Color / High
+     * contrast the ink is drawn opaque on top.
+     */
+    val crispInk: Boolean = false,
+    /** The ink layer samples the edited colors (tone, color, detail); false = the plain photo. */
+    val inkFromEdited: Boolean = true,
 
     // --- Paper & cutout (CPU) ---
     val paperFlatten: Float = 1f,      // 0..1 strength of white-paper lighting correction

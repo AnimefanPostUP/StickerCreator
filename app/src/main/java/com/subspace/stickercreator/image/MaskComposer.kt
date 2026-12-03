@@ -53,31 +53,9 @@ class MaskComposer : AutoCloseable {
     }
 
     private fun apply(ctx: Segmentation.Context, cur: Mat, op: SelectionOp): Mat {
-        val w = ctx.w
-        val h = ctx.h
-        val short = min(w, h)
         if (op.tool == SelectTool.CLEANUP) return ctx.outlineCleanup(cur)
         if (op.isCleanupBrush) return brushCleanup(ctx, cur, op)
-        val pts = op.points.chunked(2).filter { it.size == 2 }.map { Point(it[0] * w.toDouble(), it[1] * h.toDouble()) }
-        val region: Mat = when (op.tool) {
-            SelectTool.AUTO ->
-                if (pts.isEmpty()) Mat.zeros(h, w, CvType.CV_8UC1)
-                else ctx.autoAt(pts[0].x, pts[0].y, searchRadius = (short * 0.03).roundToInt())
-            SelectTool.LASSO, SelectTool.POLYGON ->
-                if (pts.size < 3) Mat.zeros(h, w, CvType.CV_8UC1)
-                else if (op.smart) ctx.smart(pts) else ctx.polygonMask(pts)
-            SelectTool.BRUSH -> {
-                val stroke = strokeMask(w, h, pts, max(1.0, op.radius * short.toDouble()))
-                when (op.brush) {
-                    BrushKind.PAINT -> stroke
-                    BrushKind.ELEMENT -> ctx.elements(stroke).also { stroke.release() }
-                    BrushKind.PAPER -> ctx.whiteSpace(stroke).also { stroke.release() }
-                    BrushKind.REFINE -> ctx.refine(stroke).also { stroke.release() }
-                    BrushKind.CLEANUP -> error("handled above")
-                }
-            }
-            SelectTool.CLEANUP -> error("handled above")
-        }
+        val region = region(ctx, op)
         val out = Mat()
         when (op.mode) {
             SelectMode.NEW -> region.copyTo(out)
@@ -101,17 +79,6 @@ class MaskComposer : AutoCloseable {
         return ctx.brushCleanup(cur, stroke).also { stroke.release() }
     }
 
-    private fun strokeMask(w: Int, h: Int, pts: List<Point>, r: Double): Mat {
-        val m = Mat.zeros(h, w, CvType.CV_8UC1)
-        val ri = r.roundToInt()
-        val white = Scalar(255.0)
-        for (i in pts.indices) {
-            Imgproc.circle(m, pts[i], ri, white, -1)
-            if (i > 0) Imgproc.line(m, pts[i - 1], pts[i], white, 2 * ri)
-        }
-        return m
-    }
-
     private fun clearCache() {
         cache.forEach { it.second.release() }
         cache.clear()
@@ -121,5 +88,48 @@ class MaskComposer : AutoCloseable {
         clearCache()
         base?.release()
         base = null
+    }
+
+    companion object {
+        /**
+         * The area a tap / lasso / polygon / brush step covers (binary 8UC1, caller releases),
+         * before it is combined with the current selection. Not for the cleanup tools.
+         */
+        fun region(ctx: Segmentation.Context, op: SelectionOp): Mat {
+            val w = ctx.w
+            val h = ctx.h
+            val short = min(w, h)
+            val pts = op.points.chunked(2).filter { it.size == 2 }.map { Point(it[0] * w.toDouble(), it[1] * h.toDouble()) }
+            return when (op.tool) {
+                SelectTool.AUTO ->
+                    if (pts.isEmpty()) Mat.zeros(h, w, CvType.CV_8UC1)
+                    else ctx.autoAt(pts[0].x, pts[0].y, searchRadius = (short * 0.03).roundToInt())
+                SelectTool.LASSO, SelectTool.POLYGON ->
+                    if (pts.size < 3) Mat.zeros(h, w, CvType.CV_8UC1)
+                    else if (op.smart) ctx.smart(pts) else ctx.polygonMask(pts)
+                SelectTool.BRUSH -> {
+                    val stroke = strokeMask(w, h, pts, max(1.0, op.radius * short.toDouble()))
+                    when (op.brush) {
+                        BrushKind.PAINT -> stroke
+                        BrushKind.ELEMENT -> ctx.elements(stroke).also { stroke.release() }
+                        BrushKind.PAPER -> ctx.whiteSpace(stroke).also { stroke.release() }
+                        BrushKind.REFINE -> ctx.refine(stroke).also { stroke.release() }
+                        BrushKind.CLEANUP -> stroke
+                    }
+                }
+                SelectTool.CLEANUP -> Mat.zeros(h, w, CvType.CV_8UC1)
+            }
+        }
+
+        fun strokeMask(w: Int, h: Int, pts: List<Point>, r: Double): Mat {
+            val m = Mat.zeros(h, w, CvType.CV_8UC1)
+            val ri = r.roundToInt()
+            val white = Scalar(255.0)
+            for (i in pts.indices) {
+                Imgproc.circle(m, pts[i], ri, white, -1)
+                if (i > 0) Imgproc.line(m, pts[i - 1], pts[i], white, 2 * ri)
+            }
+            return m
+        }
     }
 }

@@ -8,9 +8,13 @@ import org.opencv.core.Mat
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 import kotlin.math.min
+import kotlin.math.roundToInt
 
-/** CPU-prepared inputs for [StickerShader]; all ARGB_8888 and the same size. */
-class PreparedLayers(val base: Bitmap, val mask: Bitmap, val border: Bitmap, val ink: Bitmap)
+/**
+ * CPU-prepared inputs for [StickerShader]; all ARGB_8888 and the same size.
+ * [inkBias]: local ink threshold shift (0.5 = none), null when nothing was painted.
+ */
+class PreparedLayers(val base: Bitmap, val mask: Bitmap, val border: Bitmap, val ink: Bitmap, val inkBias: Bitmap?)
 
 /**
  * CPU half of the editor: lighting correction, segmentation context, selection mask, border,
@@ -43,10 +47,24 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
     /** Color-smoothed / quantized image (null = same as the flat image). */
     private var simpleKey: Any? = null
     private var simple: Mat? = null
-    /** Colors as shown: [plain], or color-smoothed / quantized. */
+    /** Colors after the CPU edits (smoothing, quantization, detail); [baseOwned] = must be released. */
+    private var baseMat: Mat? = null
+    private var baseOwned = false
     private var base: Bitmap? = null
+    /** The light-corrected photo without any edits (ink source option), made on demand. */
+    private var origRgb8: Mat? = null
     private var inkKey: Any? = null
+    private var inkMat: Mat? = null
+    private var inkOwned = false
     private var ink: Bitmap? = null
+
+    private val inkComposer = InkBiasComposer()
+    private var biasKey: Any? = null
+    private var biasMat: Mat? = null
+    private var biasBmp: Bitmap? = null
+    /** Base with the blur halo around lines removed ("crisp black lines"). */
+    private var crispKey: Any? = null
+    private var crispBmp: Bitmap? = null
 
     private var ctxKey: Any? = null
     private var ctx: Segmentation.Context? = null
@@ -88,30 +106,38 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
         // 1c. detail: denoise, clarity / texture, sharpening
         val bk = listOf(sk, pp.detail)
         if (baseKey != bk) {
+            if (baseOwned) baseMat?.release()
             val src = simple ?: flatRgb8!!
-            base = when {
-                !pp.detail.isIdentity -> {
-                    val m = DetailEnhance.apply(src, pp.detail)
-                    LinearColor.rgb8ToBitmap(m).also { m.release() }
-                }
-                simple != null -> LinearColor.rgb8ToBitmap(simple!!)
-                else -> plain
+            if (!pp.detail.isIdentity) {
+                baseMat = DetailEnhance.apply(src, pp.detail)
+                baseOwned = true
+                base = LinearColor.rgb8ToBitmap(baseMat!!)
+            } else {
+                baseMat = src
+                baseOwned = false
+                base = if (simple != null) LinearColor.rgb8ToBitmap(simple!!) else plain
             }
             baseKey = bk
         }
 
-        // 2. ink source: a pre-blurred copy, so the soft threshold yields smooth curves
-        //    (line art, ink overlay); otherwise just the base itself
-        val needsInk = s.mode == RenderMode.LINE_ART || s.inkOverlay > 0f
+        // 2. ink source: the edited colors or the plain photo, pre-blurred so the soft threshold
+        //    yields smooth curves (line art, ink overlay, crisp lines)
+        val needsInk = s.mode == RenderMode.LINE_ART || s.inkOverlay > 0f || s.crispInk
         val lineSigma = if (needsInk) pp.lineSigma else 0.0
-        val ik = listOf(flatKey, lineSigma)
+        val ik = listOf(if (s.inkFromEdited) bk else "original", lineSigma)
         if (inkKey != ik) {
-            ink = if (lineSigma > 0.3) {
+            if (inkOwned) inkMat?.release()
+            val src = if (s.inkFromEdited) baseMat!! else original()
+            if (lineSigma > 0.3) {
                 val blurred = Mat()
-                Imgproc.GaussianBlur(flatRgb8!!, blurred, Size(0.0, 0.0), lineSigma)
-                LinearColor.rgb8ToBitmap(blurred).also { blurred.release() }
+                Imgproc.GaussianBlur(src, blurred, Size(0.0, 0.0), lineSigma)
+                inkMat = blurred
+                inkOwned = true
+                ink = LinearColor.rgb8ToBitmap(blurred)
             } else {
-                plain
+                inkMat = src
+                inkOwned = false
+                ink = if (s.inkFromEdited) base else LinearColor.rgb8ToBitmap(src)
             }
             inkKey = ik
         }
@@ -168,14 +194,46 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
             b.release()
             borderKey = brk
         }
-        return PreparedLayers(base!!, maskBmp!!, borderBmp!!, ink!!)
+
+        // 6. local ink sensitivity painting
+        val bik = listOf(ctxKey, doc.inkOps)
+        if (biasKey != bik) {
+            biasMat = inkComposer.compose(globalCtx, ctxKey!!, doc.inkOps)
+            biasBmp = biasMat?.let { InkBiasComposer.toBitmap(it) }
+            biasKey = bik
+            crispKey = null
+        }
+
+        // 7. crisp black lines: remove the blur halo around the ink from the colors
+        val shown = if (s.crispInk && s.mode != RenderMode.LINE_ART) {
+            val haloPx = shortSide * 0.003f + lineSigma.toFloat()
+            // threshold quantized, so dragging the slider does not redo this for every pixel step
+            val thrQ = (s.inkThreshold * 100).roundToInt()
+            val hk = listOf(bk, ik, biasKey, thrQ, haloPx)
+            if (crispKey != hk) {
+                val core = CrispInk.core(inkMat!!, thrQ / 100f, biasMat)
+                val clean = CrispInk.removeHalo(baseMat!!, core, haloPx)
+                crispBmp = LinearColor.rgb8ToBitmap(clean)
+                core.release(); clean.release()
+                crispKey = hk
+            }
+            crispBmp!!
+        } else {
+            base!!
+        }
+        return PreparedLayers(shown, maskBmp!!, borderBmp!!, ink!!, biasBmp)
     }
+
+    private fun original(): Mat = origRgb8 ?: LinearColor.linearToSrgb8(maskFlat).also { origRgb8 = it }
 
     /** The current (anti-aliased) selection mask; valid until the next [prepare]. */
     fun currentMaskBitmap(): Bitmap? = maskBmp
 
     override fun close() {
         linear.release(); illumination.release()
+        if (baseOwned) baseMat?.release()
+        if (inkOwned) inkMat?.release()
+        origRgb8?.release(); inkComposer.close()
         flat?.release(); flatRgb8?.release(); simple?.release(); mask?.release(); maskFlat.release()
         ctx?.close(); composer.close()
         opContexts.values.forEach { it.close() }
