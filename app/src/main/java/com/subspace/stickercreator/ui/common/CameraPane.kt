@@ -7,6 +7,7 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 import android.graphics.Bitmap
 import android.os.SystemClock
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -51,6 +52,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.subspace.stickercreator.scan.LevelCal
 import com.subspace.stickercreator.scan.LensCalibration
 import com.subspace.stickercreator.scan.LensSource
 import com.subspace.stickercreator.scan.MotionSnapshot
@@ -89,8 +91,10 @@ fun CameraPane(
     var auto by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var openedAt by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    var leveling by remember { mutableStateOf(false) }
     val shot by rememberUpdatedState(onShot)
 
+    BackHandler(enabled = leveling) { leveling = false }
     DisposableEffect(Unit) {
         monitor.start()
         onDispose { monitor.stop() }
@@ -98,7 +102,7 @@ fun CameraPane(
 
     fun shoot(waitForStill: Boolean) {
         val r = rig ?: return
-        if (shooting || busy) return
+        if (shooting || busy || leveling) return
         shooting = true
         scope.launch {
             if (waitForStill) withTimeoutOrNull(3000) { monitor.state.first { it.isStable } }
@@ -111,8 +115,8 @@ fun CameraPane(
     }
 
     // Auto-shoot: once, as soon as the phone is steady (with a short grace period after opening).
-    LaunchedEffect(rig, auto) {
-        if (rig == null || !auto) return@LaunchedEffect
+    LaunchedEffect(rig, auto, leveling) {
+        if (rig == null || !auto || leveling) return@LaunchedEffect
         openedAt = SystemClock.elapsedRealtime()
         while (true) {
             delay(100)
@@ -134,6 +138,7 @@ fun CameraPane(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = onCancel) { Icon(Icons.Filled.Close, "Cancel", tint = Color.White) }
                     Text(title, color = Color.White, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                    LevelButton(motion.calibration != LevelCal.NONE, enabled = !shooting && !busy) { leveling = true }
                     StabilityBadge(motion.score, motion.isStable)
                 }
                 Text(hint, color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(start = 12.dp, end = 12.dp))
@@ -146,7 +151,7 @@ fun CameraPane(
                 }
                 val angle = motion.angleTo(referenceRotation)
                 Text(
-                    lensText + (angle?.let { "  ·  %.0f° from reference".format(it) } ?: ""),
+                    lensText + (angle?.let { "  ·  %.0f° from reference".format(it) } ?: "") + levelText(motion),
                     color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp,
                     modifier = Modifier.padding(start = 12.dp, top = 2.dp),
                 )
@@ -184,7 +189,18 @@ fun CameraPane(
                 }
                 Spacer(Modifier.width(96.dp))
             }
+            if (leveling) LevelingPanel(monitor, onClose = { leveling = false })
         }
+    }
+}
+
+/** "  ·  tilt 4° (level calibrated)" for the camera info line; empty without a sensor reading. */
+fun levelText(motion: MotionSnapshot): String {
+    val t = motion.tiltDeg ?: return ""
+    return "  ·  tilt %.0f°".format(t) + when (motion.calibration) {
+        LevelCal.NONE -> ""
+        LevelCal.SESSION -> " (level calibrated, this session)"
+        LevelCal.SAVED -> " (level calibrated)"
     }
 }
 

@@ -6,6 +6,8 @@
     <uses-feature android:name="android.hardware.sensor.accelerometer" android:required="false" />
 
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- leveling calibration: buzzes when a measurement is done (the screen faces the table) -->
+    <uses-permission android:name="android.permission.VIBRATE" />
 
     <application
         android:allowBackup="true"

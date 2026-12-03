@@ -6,6 +6,7 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.SystemClock
+import com.subspace.stickercreator.data.AppPrefs
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -13,10 +14,15 @@ import kotlin.math.abs
 import kotlin.math.acos
 import kotlin.math.sqrt
 
+/** Which leveling calibration the gravity is corrected with. */
+enum class LevelCal { NONE, SESSION, SAVED }
+
 /**
  * Snapshot of how still the phone is.
  * @param score 0 = shaking .. 1 = perfectly still
- * @param gravity gravity vector in device coordinates (m/s^2), for perspective correction
+ * @param gravity gravity vector in device coordinates (m/s^2), for perspective correction; with
+ *   the leveling calibration ([calibration]) already applied
+ * @param rawGravity the same, as the sensor reports it (for the calibration itself)
  * @param rotation orientation quaternion [w, x, y, z] (game rotation vector), for angle diversity
  */
 data class MotionSnapshot(
@@ -26,8 +32,19 @@ data class MotionSnapshot(
     val stableForMs: Long = 0,
     val gravity: FloatArray? = null,
     val rotation: FloatArray? = null,
+    val rawGravity: FloatArray? = null,
+    val calibration: LevelCal = LevelCal.NONE,
 ) {
     val isStable get() = stableForMs >= STABLE_MS
+
+    /** How far the camera's view is tilted from straight down / up (degrees), or null if unknown. */
+    val tiltDeg: Float?
+        get() {
+            val g = gravity ?: return null
+            val n = sqrt(g[0] * g[0] + g[1] * g[1] + g[2] * g[2])
+            if (n < 1f) return null
+            return Math.toDegrees(acos((abs(g[2]) / n).coerceIn(0f, 1f).toDouble())).toFloat()
+        }
 
     /** Angle between this orientation and [other] in degrees, or null if unknown. */
     fun angleTo(other: FloatArray?): Float? {
@@ -49,6 +66,7 @@ data class MotionSnapshot(
  */
 class MotionStabilityMonitor(context: Context) : SensorEventListener {
     private val sm = context.getSystemService(SensorManager::class.java)
+    private val prefs = AppPrefs.get(context)
     private val gyroSensor = sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
     private val linAccSensor = sm.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
     private val gravitySensor = sm.getDefaultSensor(Sensor.TYPE_GRAVITY)
@@ -63,6 +81,14 @@ class MotionStabilityMonitor(context: Context) : SensorEventListener {
     private var accEma = 0f
     private var stableSince = 0L
     private var gravity: FloatArray? = null
+    private var rawGravity: FloatArray? = null
+    private var calibration = LevelCal.NONE
+
+    /**
+     * Leveling offset (device x / y, m/s²) used only while this monitor lives (one camera
+     * screen), instead of the remembered one; null = the remembered one, if any.
+     */
+    val sessionBias = MutableStateFlow<FloatArray?>(null)
     private var rotation: FloatArray? = null
 
     fun start() {
@@ -77,7 +103,19 @@ class MotionStabilityMonitor(context: Context) : SensorEventListener {
         when (e.sensor.type) {
             Sensor.TYPE_GYROSCOPE -> gyroEma = 0.8f * gyroEma + 0.2f * mag(e.values)
             Sensor.TYPE_LINEAR_ACCELERATION -> accEma = 0.8f * accEma + 0.2f * mag(e.values)
-            Sensor.TYPE_GRAVITY -> gravity = e.values.copyOf(3)
+            Sensor.TYPE_GRAVITY -> {
+                val raw = e.values.copyOf(3)
+                rawGravity = raw
+                // the sensor offset (leveling calibration) is taken out: this screen's own, or the remembered one
+                val s = prefs.settings.value
+                val session = sessionBias.value
+                val (bx, by) = when {
+                    session != null -> { calibration = LevelCal.SESSION; session[0] to session[1] }
+                    s.levelCalibrated -> { calibration = LevelCal.SAVED; s.levelBiasX to s.levelBiasY }
+                    else -> { calibration = LevelCal.NONE; 0f to 0f }
+                }
+                gravity = floatArrayOf(raw[0] - bx, raw[1] - by, raw[2])
+            }
             Sensor.TYPE_GAME_ROTATION_VECTOR -> {
                 val q = FloatArray(4)
                 SensorManager.getQuaternionFromVector(q, e.values)
@@ -85,9 +123,12 @@ class MotionStabilityMonitor(context: Context) : SensorEventListener {
             }
         }
         val now = SystemClock.elapsedRealtime()
-        // Thresholds: ~3 deg/s rotation, ~0.25 m/s^2 translation shake.
-        val still = gyroEma < GYRO_STILL && accEma < ACC_STILL
-        if (!still) stableSince = 0L else if (stableSince == 0L) stableSince = now
+        // Thresholds: ~3 deg/s rotation, ~0.25 m/s^2 translation shake. With hysteresis: still
+        // starts below them, but only ends above twice them, so sensor noise flickering around
+        // the threshold does not keep resetting the steady time.
+        val calm = gyroEma < GYRO_STILL && accEma < ACC_STILL
+        val moving = gyroEma > GYRO_STILL * 2 || accEma > ACC_STILL * 2
+        if (stableSince == 0L) { if (calm) stableSince = now } else if (moving) stableSince = 0L
         val score = ((1f - gyroEma / GYRO_SHAKY).coerceIn(0f, 1f) * (1f - accEma / ACC_SHAKY).coerceIn(0f, 1f))
         _state.value = MotionSnapshot(
             gyro = gyroEma,
@@ -96,6 +137,8 @@ class MotionStabilityMonitor(context: Context) : SensorEventListener {
             stableForMs = if (stableSince == 0L) 0 else now - stableSince,
             gravity = gravity,
             rotation = rotation,
+            rawGravity = rawGravity,
+            calibration = calibration,
         )
     }
 

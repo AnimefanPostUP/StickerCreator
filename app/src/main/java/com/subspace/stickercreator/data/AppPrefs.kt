@@ -139,6 +139,17 @@ data class AppSettings(
     val exportQuality: Int = 90,
     /** Saving: the preview background ([background]) is drawn behind the sticker. */
     val exportWithBackground: Boolean = false,
+    /**
+     * Leveling calibration (camera): offset of this phone's gravity sensor in device x / y (m/s²),
+     * subtracted from every gravity reading so the angle correction of photos is exact.
+     */
+    val levelCalibrated: Boolean = false,
+    val levelBiasX: Float = 0f,
+    val levelBiasY: Float = 0f,
+    /** Leveling on the phone's back (screen up) instead of screen-down: only for flat backs. */
+    val levelFlatBack: Boolean = false,
+    /** The flat-back warning was dismissed with "Don't show again". */
+    val levelFlatBackNoWarn: Boolean = false,
     /** Editor rotate mode: the angle moves in steps of [rotateSnapStep] degrees (off = free). */
     val rotateSnap: Boolean = true,
     val rotateSnapStep: Float = 5f,
