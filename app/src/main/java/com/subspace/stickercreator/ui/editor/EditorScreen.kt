@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Details
 import androidx.compose.material.icons.filled.Draw
 import androidx.compose.material.icons.filled.Exposure
+import androidx.compose.material.icons.filled.Healing
 import androidx.compose.material.icons.filled.FilterCenterFocus
 import androidx.compose.material.icons.filled.FormatColorFill
 import androidx.compose.material.icons.filled.Gesture
@@ -105,6 +106,9 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.subspace.stickercreator.data.AppSettings
 import com.subspace.stickercreator.data.BrushStroke
 import com.subspace.stickercreator.data.CompareMode
+import com.subspace.stickercreator.data.EdgeColor
+import com.subspace.stickercreator.data.EdgeStyle
+import com.subspace.stickercreator.data.RetouchTool
 import com.subspace.stickercreator.data.EditSettings
 import com.subspace.stickercreator.data.Fx
 import com.subspace.stickercreator.data.InkBlend
@@ -141,9 +145,12 @@ private enum class EditorTab(val label: String, val icon: ImageVector, val group
     INK("Ink", Icons.Filled.Draw),
     BORDER("Border", AppIcons.BorderBlob, Fx.BORDER),
     PRESETS("Presets", Icons.Filled.Bookmarks),
+    RETOUCH("Retouch", Icons.Filled.Healing, Fx.RETOUCH),
 }
 
 private val BORDER_COLORS = listOf(Color.White, Color.Black, Color(0xFFFFF3C4), Color(0xFFFFD1DC), Color(0xFFCDEBFF))
+private val EDGE_COLORS = listOf(Color.Black, Color.White, Color(0xFF1B2A49), Color(0xFF3E2723))
+private val RETOUCH_COLORS = listOf(Color.White, Color.Black, Color(0xFFF5F1E8))
 private val INK_COLORS = listOf(Color.Black, Color(0xFF1B2A49), Color(0xFF3E2723), Color(0xFF4A148C), Color.White)
 
 /** Switch-off helpers for the effect sliders ([Fx]). */
@@ -181,6 +188,8 @@ fun EditorScreen(
     val cleanupTools = remember { ToolState(SelectTool.BRUSH, 0.02f) }
     val brushPreview = remember { BrushPreview() }
     val inkActive = tab == EditorTab.INK && inkPaint.active
+    val retouch = remember { RetouchState() }
+    val retouchActive = tab == EditorTab.RETOUCH
     val cleanup = ui.cleanup != null
     LaunchedEffect(inkActive && inkPaint.show) { vm.setInkView(inkActive && inkPaint.show) }
     val zoom = remember { ZoomState() }
@@ -212,7 +221,8 @@ fun EditorScreen(
         tools.load(p.select)
         inkPaint.load(p)
         cleanupTools.radius = p.cleanupRadius
-        snapshotFlow { toolPrefsOf(tools, inkPaint, cleanupTools) }.drop(1).collectLatest {
+        retouch.load(p)
+        snapshotFlow { toolPrefsOf(tools, inkPaint, cleanupTools, retouch) }.drop(1).collectLatest {
             delay(300)
             vm.saveTools(it)
         }
@@ -238,6 +248,19 @@ fun EditorScreen(
     val borderColorRequest = {
         ColorRequest("Border color (outer)", s.borderColorArgb, BORDER_COLORS.map { it.toArgb() }) { c, final ->
             vm.updateSettings { it.copy(borderColorArgb = c) }
+            if (final) vm.commit()
+        }
+    }
+    val retouchColorRequest = {
+        ColorRequest("Retouch brush color", retouch.colorArgb, RETOUCH_COLORS.map { it.toArgb() }) { c, _ -> retouch.colorArgb = c }
+    }
+    fun edgeColorRequest(inner: Boolean): ColorRequest {
+        val st = if (inner) s.edgeInner else s.edgeOuter
+        return ColorRequest(if (inner) "Edge color (inner)" else "Edge color", st.colorArgb, EDGE_COLORS.map { it.toArgb() }) { c, final ->
+            vm.updateSettings {
+                if (inner) it.copy(edgeFix = true, edgeInner = it.edgeInner.copy(color = EdgeColor.CUSTOM, colorArgb = c))
+                else it.copy(edgeFix = true, edgeOuter = it.edgeOuter.copy(color = EdgeColor.CUSTOM, colorArgb = c))
+            }
             if (final) vm.commit()
         }
     }
@@ -292,11 +315,12 @@ fun EditorScreen(
                 val activeTools = when {
                     cleanup -> cleanupTools
                     inkActive -> inkPaint.tools
+                    retouchActive -> retouch.tools
                     else -> tools
                 }
                 EditorCanvas(
                     ui, zoom, activeTools,
-                    toolActive = cleanup || tab == EditorTab.SELECT || inkActive,
+                    toolActive = cleanup || tab == EditorTab.SELECT || inkActive || retouchActive,
                     background = if (prefs.backgroundOn) prefs.background else null,
                     customBackground = Color(prefs.customBackgroundArgb),
                     compare = when {
@@ -307,6 +331,7 @@ fun EditorScreen(
                     strokeColor = when {
                         cleanup -> Color(0xFF00C853)
                         inkActive -> inkPaint.mode.color
+                        retouchActive -> if (retouch.tool == RetouchTool.EDGES) retouch.edgeMode.color else retouch.tool.color
                         else -> null
                     },
                     showTapMarker = tab == EditorTab.SELECT && !cleanup,
@@ -331,6 +356,9 @@ fun EditorScreen(
                         when {
                             cleanup -> vm.adjustCleanup { it.copy(protect = it.protect + BrushStroke(op.points, op.radius)) }
                             inkActive -> vm.addInkOp(InkOp(op, inkPaint.mode, inkPaint.strength, inkPaint.softness))
+                            retouchActive && retouch.tool == RetouchTool.EDGES ->
+                                vm.addEdgeOp(InkOp(op, retouch.edgeMode, retouch.strength, retouch.softness))
+                            retouchActive -> vm.addRetouch(retouch.op(op))
                             else -> vm.addOp(op)
                         }
                     },
@@ -517,6 +545,24 @@ fun EditorScreen(
                                 "deeper inside (holes and gaps closed by \"Fill inside\" / \"Fill slits\").",
                         )
                     }
+                    EditorTab.RETOUCH -> RetouchPanel(
+                        ui, retouch, vm, brushPreview,
+                        colorRow = {
+                            ColorRow(
+                                "Color", retouch.colorArgb, RETOUCH_COLORS,
+                                onPick = { retouch.colorArgb = it },
+                                onCustom = { openColor(retouchColorRequest()) },
+                                onEyedropper = { startEyedrop(retouchColorRequest()) },
+                            )
+                        },
+                        edgeSettings = {
+                            EdgeFixSettings(
+                                s, vm, set, commit,
+                                onCustom = { inner -> openColor(edgeColorRequest(inner)) },
+                                onEyedrop = { inner -> startEyedrop(edgeColorRequest(inner)) },
+                            )
+                        },
+                    )
                     EditorTab.PRESETS -> PresetsPanel(
                         presets, thumbs,
                         tab = prefs.presetTab,
@@ -776,4 +822,84 @@ private fun BlendModeRow(selected: InkBlend, onPick: (InkBlend) -> Unit) {
             }
         }
     }
+}
+
+/** Retouch tab, edge fix: recolor / soften the pixels along the cut edge (outer, holes). */
+@Composable
+private fun EdgeFixSettings(
+    s: EditSettings,
+    vm: EditorViewModel,
+    set: (EditSettings.() -> EditSettings) -> Unit,
+    commit: () -> Unit,
+    onCustom: (inner: Boolean) -> Unit,
+    onEyedrop: (inner: Boolean) -> Unit,
+) {
+    CompactToggle("Edge fix", s.edgeFix) { v -> vm.edit { it.copy(settings = it.settings.copy(edgeFix = v)) } }
+    CompactToggle("Separate inner / outer outlines", s.edgeSeparate) { v ->
+        // the inner settings start as a copy of the shared ones
+        vm.edit { d ->
+            val cur = d.settings
+            d.copy(settings = cur.copy(edgeSeparate = v, edgeInner = if (v && !cur.edgeSeparate) cur.edgeOuter else cur.edgeInner))
+        }
+    }
+    if (s.edgeSeparate) {
+        Text("Outer outline", fontSize = 12.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(top = 4.dp))
+    }
+    EdgeStyleControls(
+        s.edgeOuter, s.edgeFix,
+        onChange = { st, final ->
+            if (final) vm.edit { it.copy(settings = it.settings.copy(edgeFix = true, edgeOuter = st)) }
+            else set { copy(edgeFix = true, edgeOuter = st) }
+        },
+        commit = commit, onCustom = { onCustom(false) }, onEyedrop = { onEyedrop(false) },
+    )
+    if (s.edgeSeparate) {
+        SectionDivider()
+        Text("Inner outlines (edges of holes)", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        EdgeStyleControls(
+            s.edgeInner, s.edgeFix,
+            onChange = { st, final ->
+                if (final) vm.edit { it.copy(settings = it.settings.copy(edgeFix = true, edgeInner = st)) }
+                else set { copy(edgeFix = true, edgeInner = st) }
+            },
+            commit = commit, onCustom = { onCustom(true) }, onEyedrop = { onEyedrop(true) },
+        )
+    }
+    Hint(
+        "Edge fix lays a color onto the pixels along the cut edge and / or softens them, e.g. Black turns the " +
+            "white paper fringe between the outline and the transparent edge black, so it does not clash with the " +
+            "border. Black only darkens light pixels, White only lightens dark ones. Paint with the brush above to " +
+            "make it stronger / weaker in places.",
+    )
+}
+
+@Composable
+private fun EdgeStyleControls(
+    st: EdgeStyle,
+    enabled: Boolean,
+    onChange: (EdgeStyle, Boolean) -> Unit,
+    commit: () -> Unit,
+    onCustom: () -> Unit,
+    onEyedrop: () -> Unit,
+) {
+    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().height(32.dp)) {
+        EdgeColor.entries.forEachIndexed { i, c ->
+            SegmentedButton(
+                selected = st.color == c,
+                onClick = { if (c == EdgeColor.CUSTOM && st.color == c) onCustom() else onChange(st.copy(color = c), true) },
+                shape = SegmentedButtonDefaults.itemShape(i, EdgeColor.entries.size),
+                icon = {},
+            ) { Text(c.label, fontSize = 11.sp, maxLines = 1) }
+        }
+    }
+    if (st.color == EdgeColor.CUSTOM) {
+        ColorRow(
+            "Edge color", st.colorArgb, EDGE_COLORS,
+            onPick = { c -> onChange(st.copy(colorArgb = c), true) },
+            onCustom = onCustom, onEyedropper = onEyedrop,
+        )
+    }
+    CompactSlider("Width", st.width, 0f..1f, 0.3f, { onChange(st.copy(width = it), false) }, commit, icon = Icons.Filled.LineWeight, track = Tracks.Width, enabled = enabled)
+    CompactSlider("Color amount", st.strength, 0f..1f, 1f, { onChange(st.copy(strength = it), false) }, commit, icon = Icons.Filled.Contrast, track = Tracks.Plain, enabled = enabled && st.color != EdgeColor.NONE)
+    CompactSlider("Soften", st.soften, 0f..1f, 0f, { onChange(st.copy(soften = it), false) }, commit, icon = Icons.Filled.BlurOn, track = Tracks.Softness, enabled = enabled)
 }

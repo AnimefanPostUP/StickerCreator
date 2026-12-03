@@ -55,7 +55,7 @@ class MaskComposer : AutoCloseable {
 
     private fun apply(ctx: Segmentation.Context, cur: Mat, op: SelectionOp): Mat {
         if (op.tool == SelectTool.CLEANUP) {
-            val res = ctx.outlineCleanup(cur)
+            val res = ctx.outlineCleanup(cur, op.inner)
             if (op.protect.isNotEmpty()) {
                 // painted-over parts the cleanup wanted to remove are kept
                 val keep = protectMask(ctx.w, ctx.h, op.protect)

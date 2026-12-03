@@ -24,8 +24,10 @@ import com.subspace.stickercreator.data.EditorDoc
 import com.subspace.stickercreator.data.Preset
 import com.subspace.stickercreator.data.PresetRepository
 import com.subspace.stickercreator.data.SelectMode
+import com.subspace.stickercreator.data.RetouchOp
 import com.subspace.stickercreator.data.SelectionOp
 import com.subspace.stickercreator.data.InkOp
+import com.subspace.stickercreator.data.Fx
 import com.subspace.stickercreator.data.WorkFiles
 import com.subspace.stickercreator.image.BitmapIO
 import com.subspace.stickercreator.image.GpuRenderer
@@ -212,7 +214,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         var stepOutline: List<FloatArray>? = null
         val bmp = runCatching {
             mutex.withLock {
-                val doc = state.doc.copy(settings = state.doc.settings.effective())
+                val doc = state.doc.effective()
                 val layers = p.prepare(doc, state.cleanup)
                 outline = p.currentOutline()
                 stepOutline = p.currentStepOutline()
@@ -300,6 +302,17 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearInkOps() = edit { it.copy(inkOps = emptyList()) }
 
+    fun addRetouch(op: RetouchOp) = edit { d -> d.copy(retouch = d.retouch + op) }
+
+    fun clearRetouch() = edit { it.copy(retouch = emptyList()) }
+
+    /** Edge fix brush stroke; painting switches the edge fix on. */
+    fun addEdgeOp(op: InkOp) = edit { d ->
+        d.copy(edgeOps = d.edgeOps + op, settings = d.settings.copy(edgeFix = true).toggled(Fx.RETOUCH, true))
+    }
+
+    fun clearEdgeOps() = edit { it.copy(edgeOps = emptyList()) }
+
     fun setInkView(on: Boolean) {
         if (_ui.value.inkView == on) return
         _ui.update { it.copy(inkView = on) }
@@ -314,9 +327,9 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     // ---------------- outline cleanup review ----------------
 
     /** Starts reviewing an outline cleanup: the preview shows what it would remove. */
-    fun startCleanup(tolerance: Float?, gapClose: Float?) {
+    fun startCleanup(tolerance: Float?, gapClose: Float?, inner: Boolean = false) {
         _ui.update {
-            it.copy(cleanup = SelectionOp(SelectTool.CLEANUP, SelectMode.ADD, emptyList(), tolerance = tolerance, gapClose = gapClose))
+            it.copy(cleanup = SelectionOp(SelectTool.CLEANUP, SelectMode.ADD, emptyList(), tolerance = tolerance, gapClose = gapClose, inner = inner))
         }
         requestRender()
     }
@@ -370,7 +383,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     fun requestThumbnails(list: List<Preset>) {
         val src = _ui.value.original ?: return
         val doc = _ui.value.doc
-        val key = listOf(list.map { it.id to it.settings }, doc.ops, doc.inkOps, loadedVersion)
+        val key = listOf(list.map { it.id to it.settings }, doc.ops, doc.inkOps, doc.retouch, doc.edgeOps, loadedVersion)
         if (key == thumbKey) return
         thumbKey = key
         thumbJob?.cancel()
@@ -385,7 +398,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 }.also { thumbPipeline = it }
                 for (p in list) {
                     ensureActive()
-                    val d = doc.copy(settings = p.settings.effective())
+                    val d = doc.copy(settings = p.settings).effective()
                     val bmp = runCatching { thumbRenderer.render(pipe.prepare(d), d.settings) }.getOrNull() ?: continue
                     _thumbs.update { it + (p.id to bmp) }
                 }
@@ -449,7 +462,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 Log.i(EXPORT_TAG, "source ${full.width}x${full.height} (${ms()} ms)")
                 step(0.1f, "Cutting out and applying edits (${full.width} × ${full.height})…")
                 val out = StickerPipeline(full).use { p ->
-                    val eff = doc.copy(settings = doc.settings.effective())
+                    val eff = doc.effective()
                     val layers = p.prepare(eff)
                     Log.i(EXPORT_TAG, "layers prepared (${ms()} ms)")
                     step(0.75f, "Rendering…")

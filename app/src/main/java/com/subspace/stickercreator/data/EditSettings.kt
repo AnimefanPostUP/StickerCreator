@@ -13,6 +13,24 @@ enum class RenderMode(val label: String) {
     LINE_ART("Line art"),
 }
 
+/** What the edge fix lays onto the pixels along the cut edge. */
+@Serializable
+enum class EdgeColor(val label: String) { NONE("None"), BLACK("Black"), WHITE("White"), CUSTOM("Color") }
+
+/**
+ * Edge fix for one kind of outline (outer silhouette, or the edges of holes inside).
+ * [width] 0..1 band width, [strength] 0..1 how much of [color] is laid on, [soften] 0..1 blur
+ * inside the band.
+ */
+@Serializable
+data class EdgeStyle(
+    val width: Float = 0.3f,
+    val strength: Float = 1f,
+    val soften: Float = 0f,
+    val color: EdgeColor = EdgeColor.BLACK,
+    val colorArgb: Int = 0xFF000000.toInt(),
+)
+
 /** How the ink color is combined with the colors below it (Color / High contrast). */
 @Serializable
 enum class InkBlend(val label: String) {
@@ -31,6 +49,7 @@ object Fx {
     const val COLOR = "g:color"
     const val DETAIL = "g:detail"
     const val BORDER = "g:border"
+    const val RETOUCH = "g:retouch"
 
     const val EXPOSURE = "exposure"
     const val CONTRAST = "contrast"
@@ -130,7 +149,17 @@ data class EditSettings(
     val inkBlend: InkBlend = InkBlend.NORMAL,
     /** Effects / categories switched off (see [Fx]); their values are kept. */
     val off: Set<String> = emptySet(),
+
+    // --- Edge fix (Retouch tab, CPU): recolor / soften the pixels along the cut edge ---
+    val edgeFix: Boolean = false,
+    val edgeOuter: EdgeStyle = EdgeStyle(),
+    val edgeInner: EdgeStyle = EdgeStyle(),
+    /** Inner outlines (edges of holes) use [edgeInner]; otherwise both use [edgeOuter]. */
+    val edgeSeparate: Boolean = false,
 ) {
+    /** Style used for the edges of holes inside the sticker. */
+    val edgeInnerStyle: EdgeStyle get() = if (edgeSeparate) edgeInner else edgeOuter
+
     /** Whether effect [key] (in category [group]) is on. */
     fun isOn(key: String, group: String? = null) = key !in off && (group == null || group !in off)
 
@@ -163,6 +192,7 @@ data class EditSettings(
             borderWidth = if (on(Fx.BORDER_WIDTH, Fx.BORDER)) borderWidth else 0f,
             borderBridge = if (on(Fx.BORDER_BRIDGE, Fx.BORDER)) borderBridge else 0f,
             borderFillInside = borderFillInside && on(Fx.BORDER),
+            edgeFix = edgeFix && on(Fx.RETOUCH),
             off = emptySet(),
         )
     }

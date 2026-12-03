@@ -191,8 +191,28 @@ object Segmentation {
          *     (they connect to the outside through raw paper), e.g. between an arm and the body;
          *  3. drop leftover specks.
          * Wide enclosed paper (e.g. a white body with an open outline) is kept.
+         * [inner]: holes inside the selection count as "outside" too, so splats and slivers
+         * along the edges of holes are cleaned the same way.
          */
-        fun outlineCleanup(cur: Mat): Mat {
+        fun outlineCleanup(cur: Mat, inner: Boolean = false): Mat {
+            // transparent areas enclosed by the selection (not connected to the image border)
+            val holes: Mat? = if (!inner) null else {
+                val notCur = Mat(); Core.bitwise_not(cur, notCur)
+                val out = connectedToBorder(notCur)
+                Core.subtract(notCur, out, notCur)
+                out.release()
+                if (Core.countNonZero(notCur) == 0) { notCur.release(); null } else notCur
+            }
+            /** [m] pixels connected to the image border, or (inner) to a hole. */
+            fun reachOutside(m: Mat): Mat {
+                val r = connectedToBorder(m)
+                if (holes != null) {
+                    val fromHoles = reachedFrom(holes, m)
+                    Core.bitwise_or(r, fromHoles, r)
+                    fromHoles.release()
+                }
+                return r
+            }
             // 1. dark outline (neutral dark + very dark colored ink), gaps bridged
             val dark = darkMask(flat, p.tolerance, anyHueBelow = 0.38)
             val protect = outlineProtect(dark)
@@ -200,7 +220,7 @@ object Segmentation {
             val open = Mat()
             Core.bitwise_not(closed, open)
             closed.release()
-            val outside = connectedToBorder(open)
+            val outside = reachOutside(open)
             open.release()
             val res = Mat()
             Core.bitwise_not(outside, res)
@@ -218,8 +238,9 @@ object Segmentation {
             val through = Mat()
             Core.bitwise_or(rawPaper, notRes, through)
             notRes.release()
-            val reach = connectedToBorder(through)
+            val reach = reachOutside(through)
             through.release()
+            holes?.release()
             val cand = Mat()
             Core.bitwise_and(res, rawPaper, cand)
             Core.bitwise_and(cand, reach, cand)

@@ -57,6 +57,10 @@ data class AppSettings(
     val compareSideBySide: Boolean = false,
     /** Background drawn behind transparent parts (off = plain canvas color). */
     val backgroundOn: Boolean = true,
+    /** Color picker view: 0 = wheel, 1 = sliders. */
+    val colorPickerView: Int = 0,
+    /** Color picker slider channels: 0 = RGB, 1 = HSL, 2 = HSV. */
+    val colorPickerChannels: Int = 0,
 ) {
     companion object {
         const val DEFAULT_PANEL_HEIGHT = 236f

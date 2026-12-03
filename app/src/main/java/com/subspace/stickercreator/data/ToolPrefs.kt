@@ -18,6 +18,8 @@ data class ToolSnapshot(
     val tolerance: Map<String, Float> = emptyMap(),
     /** Remembered outline gap closing per tool key. */
     val gap: Map<String, Float> = emptyMap(),
+    /** Outline cleanup: also the edges of holes inside the selection. */
+    val cleanupInner: Boolean = false,
 )
 
 /**
@@ -34,6 +36,15 @@ data class ToolPrefs(
     val inkShow: Boolean = true,
     /** Brush size in the outline cleanup review. */
     val cleanupRadius: Float = 0.02f,
+    /** Retouch tab: tool, brush size, strength, softness, paint color, smart repair. */
+    val retouchTool: RetouchTool = RetouchTool.REPAIR,
+    val retouchRadius: Float = 0.02f,
+    val retouchStrength: Float = 0.6f,
+    val retouchSoftness: Float = 0.4f,
+    val retouchColor: Int = -1,
+    val retouchSmart: Boolean = true,
+    /** Edge fix brush: stronger / weaker / reset. */
+    val edgeMode: InkMode = InkMode.STRONGER,
 ) {
     companion object {
         private const val FILE = "tools.json"

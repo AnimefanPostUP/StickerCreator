@@ -19,7 +19,10 @@ import androidx.compose.material.icons.filled.AddCircleOutline
 import androidx.compose.material.icons.filled.AutoFixNormal
 import androidx.compose.material.icons.filled.BlurOn
 import androidx.compose.material.icons.filled.Brush
+import androidx.compose.material.icons.filled.BorderStyle
 import androidx.compose.material.icons.filled.Category
+import androidx.compose.material.icons.filled.CenterFocusStrong
+import androidx.compose.material.icons.filled.Healing
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Close
@@ -62,6 +65,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.subspace.stickercreator.data.BrushKind
+import com.subspace.stickercreator.data.BrushStroke
+import com.subspace.stickercreator.data.RetouchOp
+import com.subspace.stickercreator.data.RetouchTool
 import com.subspace.stickercreator.data.InkMode
 import com.subspace.stickercreator.data.InkOp
 import com.subspace.stickercreator.data.SelectMode
@@ -85,6 +91,8 @@ internal class ToolState(tool: SelectTool = SelectTool.LASSO, radius: Float = 0.
     var smart by mutableStateOf(true)
     /** Refine brush: optimized for lines (mask the line, repair its edge). */
     var lines by mutableStateOf(false)
+    /** Outline cleanup: also the edges of holes inside the selection. */
+    var inner by mutableStateOf(false)
     /** Remembered sensitivity / gap closing per tool key ([SelectionOp.toolKey]). */
     val tolerance = mutableStateMapOf<String, Float>()
     val gap = mutableStateMapOf<String, Float>()
@@ -115,12 +123,12 @@ internal class ToolState(tool: SelectTool = SelectTool.LASSO, radius: Float = 0.
     }
 
     fun load(s: ToolSnapshot) {
-        tool = s.tool; mode = s.mode; brush = s.brush; radius = s.radius; smart = s.smart; lines = s.refineLines
+        tool = s.tool; mode = s.mode; brush = s.brush; radius = s.radius; smart = s.smart; lines = s.refineLines; inner = s.cleanupInner
         tolerance.clear(); tolerance.putAll(s.tolerance)
         gap.clear(); gap.putAll(s.gap)
     }
 
-    fun snapshot() = ToolSnapshot(tool, mode, brush, radius, smart, lines, tolerance.toMap(), gap.toMap())
+    fun snapshot() = ToolSnapshot(tool, mode, brush, radius, smart, lines, tolerance.toMap(), gap.toMap(), inner)
 }
 
 /** Ink tab: local sensitivity painting (same shape tools as the selection). */
@@ -138,6 +146,27 @@ internal class InkPaintState {
     }
 }
 
+/** Retouch tab: correction layer brushes. */
+internal class RetouchState {
+    /** Pointer tool: always the brush (radius = brush size). */
+    val tools = ToolState(SelectTool.BRUSH, 0.02f)
+    var tool by mutableStateOf(RetouchTool.REPAIR)
+    var strength by mutableFloatStateOf(0.6f)
+    var softness by mutableFloatStateOf(0.4f)
+    var colorArgb by mutableIntStateOf(-1)
+    var smart by mutableStateOf(true)
+    /** Edge fix brush: paints the edge fix stronger / weaker / back to normal. */
+    var edgeMode by mutableStateOf(InkMode.STRONGER)
+
+    fun op(shape: SelectionOp) = RetouchOp(tool, BrushStroke(shape.points, shape.radius), strength, softness, colorArgb, smart)
+
+    fun load(p: ToolPrefs) {
+        tool = p.retouchTool; tools.radius = p.retouchRadius; strength = p.retouchStrength
+        softness = p.retouchSoftness; colorArgb = p.retouchColor; smart = p.retouchSmart
+        edgeMode = p.edgeMode
+    }
+}
+
 /** Shows a brush-size circle in the middle of the preview for a moment after a size change. */
 internal class BrushPreview {
     var radius by mutableStateOf<Float?>(null)
@@ -145,7 +174,7 @@ internal class BrushPreview {
     fun show(r: Float) { radius = r; tick++ }
 }
 
-internal fun toolPrefsOf(select: ToolState, ink: InkPaintState, cleanup: ToolState) = ToolPrefs(
+internal fun toolPrefsOf(select: ToolState, ink: InkPaintState, cleanup: ToolState, retouch: RetouchState) = ToolPrefs(
     select = select.snapshot(),
     ink = ink.tools.snapshot(),
     inkMode = ink.mode,
@@ -153,7 +182,117 @@ internal fun toolPrefsOf(select: ToolState, ink: InkPaintState, cleanup: ToolSta
     inkSoftness = ink.softness,
     inkShow = ink.show,
     cleanupRadius = cleanup.radius,
+    retouchTool = retouch.tool,
+    retouchRadius = retouch.tools.radius,
+    retouchStrength = retouch.strength,
+    retouchSoftness = retouch.softness,
+    retouchColor = retouch.colorArgb,
+    retouchSmart = retouch.smart,
+    edgeMode = retouch.edgeMode,
 )
+
+/** Correction layer: repair specks, sharpen, blur, paint, erase retouching. */
+@Composable
+internal fun RetouchPanel(
+    ui: EditorViewModel.Ui,
+    rt: RetouchState,
+    vm: EditorViewModel,
+    brushPreview: BrushPreview,
+    colorRow: @Composable () -> Unit,
+    edgeSettings: @Composable () -> Unit,
+) {
+    val edges = rt.tool == RetouchTool.EDGES
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        RetouchTool.entries.forEach { t -> ToolButton(t.icon, t.label, rt.tool == t, t.color) { rt.tool = t } }
+        Spacer(Modifier.weight(1f).widthIn(min = 2.dp))
+        if (edges) ResetSelectionButton(ui.doc.edgeOps.size, vm::clearEdgeOps)
+        else ResetSelectionButton(ui.doc.retouch.size, vm::clearRetouch)
+    }
+    SectionDivider()
+    if (edges) {
+        EdgeBrush(rt, brushPreview)
+        SectionDivider()
+        edgeSettings()
+        return
+    }
+    CompactSlider(
+        "Brush size", rt.tools.radius * 100f, 0.3f..10f, 2f,
+        { rt.tools.radius = it / 100f; brushPreview.show(rt.tools.radius) }, {}, "%.1f",
+        icon = Icons.Filled.LineWeight, track = Tracks.Width,
+    )
+    val strengthLabel = when (rt.tool) {
+        RetouchTool.REPAIR -> "Sensitivity"
+        RetouchTool.PAINT, RetouchTool.ERASE -> "Opacity"
+        else -> "Strength"
+    }
+    CompactSlider(strengthLabel, rt.strength, 0.05f..1f, 0.6f, { rt.strength = it }, {}, icon = Icons.Filled.Tonality, track = Tracks.Threshold)
+    if (!(rt.tool == RetouchTool.REPAIR && rt.smart)) {
+        CompactSlider("Softness", rt.softness, 0f..1f, 0.4f, { rt.softness = it }, {}, icon = Icons.Filled.BlurOn, track = Tracks.Softness)
+    }
+    when (rt.tool) {
+        RetouchTool.REPAIR -> CompactToggle("Smart: only specks inside the brush (keeps lines)", rt.smart) { rt.smart = it }
+        RetouchTool.PAINT -> colorRow()
+        else -> Unit
+    }
+    Text(
+        when (rt.tool) {
+            RetouchTool.REPAIR -> if (rt.smart) "Repair: paint over specks, dust or smudges – marks completely inside the brush are " +
+                "rebuilt from their surroundings, lines crossing the brush stay. Higher sensitivity also catches faint marks."
+            else "Repair (whole area): everything under the brush is rebuilt from its surroundings."
+            RetouchTool.EDGES -> ""
+            RetouchTool.SHARPEN -> "Sharpen: crisper edges where you paint (e.g. blurry lines)."
+            RetouchTool.BLUR -> "Blur: softens grain, streaks or noise where you paint."
+            RetouchTool.PAINT -> "Brush: paints the color (eyedropper: pick the paper color to cover marks)."
+            RetouchTool.ERASE -> "Erase: removes the retouching under the brush (back to the image without corrections)."
+        } + " Applies to colors and ink / line art. Tap the open tab to switch all retouching off / on; two fingers zoom.",
+        fontSize = 10.sp, lineHeight = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+/** Edge fix brush: mode (stronger / weaker / reset), size, strength, softness. */
+@Composable
+private fun EdgeBrush(rt: RetouchState, brushPreview: BrushPreview) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        InkMode.entries.forEach { m -> ToolButton(m.icon, m.label, rt.edgeMode == m, m.color) { rt.edgeMode = m } }
+        Spacer(Modifier.width(8.dp))
+        Text(
+            when (rt.edgeMode) {
+                InkMode.STRONGER -> "Paint: wider, stronger edge fix there."
+                InkMode.WEAKER -> "Paint: narrower, weaker edge fix there."
+                InkMode.RESET -> "Paint: back to the normal edge fix."
+            },
+            Modifier.weight(1f), fontSize = 10.sp, lineHeight = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+    CompactSlider(
+        "Brush size", rt.tools.radius * 100f, 0.3f..10f, 2f,
+        { rt.tools.radius = it / 100f; brushPreview.show(rt.tools.radius) }, {}, "%.1f",
+        icon = Icons.Filled.LineWeight, track = Tracks.Width,
+    )
+    CompactSlider("Strength", rt.strength, 0.05f..1f, 0.6f, { rt.strength = it }, {}, icon = Icons.Filled.Tonality, track = Tracks.Threshold)
+    CompactSlider("Softness", rt.softness, 0f..1f, 0.4f, { rt.softness = it }, {}, icon = Icons.Filled.BlurOn, track = Tracks.Softness)
+}
+
+internal val RetouchTool.icon: ImageVector
+    get() = when (this) {
+        RetouchTool.REPAIR -> Icons.Filled.Healing
+        RetouchTool.EDGES -> Icons.Filled.BorderStyle
+        RetouchTool.SHARPEN -> Icons.Filled.CenterFocusStrong
+        RetouchTool.BLUR -> Icons.Filled.BlurOn
+        RetouchTool.PAINT -> Icons.Filled.Brush
+        RetouchTool.ERASE -> Icons.Filled.LayersClear
+    }
+
+/** Stroke color while painting with the tool. */
+internal val RetouchTool.color: Color
+    get() = when (this) {
+        RetouchTool.REPAIR -> Color(0xFF00BFA5)
+        RetouchTool.EDGES -> Color(0xFF00A844)
+        RetouchTool.SHARPEN -> Color(0xFFFF9100)
+        RetouchTool.BLUR -> Color(0xFF2979FF)
+        RetouchTool.PAINT -> Color(0xFFD500F9)
+        RetouchTool.ERASE -> Color(0xFF757575)
+    }
 
 /** Paint where lines should count as ink more (stronger) or less (weaker). */
 @Composable
@@ -294,7 +433,7 @@ internal fun SelectPanel(ui: EditorViewModel.Ui, tools: ToolState, vm: EditorVie
     SectionDivider()
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedButton(
-            onClick = { vm.startCleanup(tools.tolerance[CLEANUP_KEY], tools.gap[CLEANUP_KEY]) },
+            onClick = { vm.startCleanup(tools.tolerance[CLEANUP_KEY], tools.gap[CLEANUP_KEY], tools.inner) },
             modifier = Modifier.height(34.dp),
         ) {
             Icon(Icons.Filled.CleaningServices, null, Modifier.size(16.dp))
@@ -436,6 +575,10 @@ internal fun CleanupPanel(ui: EditorViewModel.Ui, brush: ToolState, select: Tool
         { brush.radius = it / 100f; brushPreview.show(brush.radius) }, {}, "%.1f",
         icon = Icons.Filled.Brush, track = Tracks.Width,
     )
+    CompactToggle("Inner areas too (edges of holes inside the selection)", c.inner) { v ->
+        select.inner = v
+        vm.adjustCleanup { it.copy(inner = v) }
+    }
     SectionDivider()
     val defGap = max(s.gapClose, 0.45f)
     SensitivitySliders(

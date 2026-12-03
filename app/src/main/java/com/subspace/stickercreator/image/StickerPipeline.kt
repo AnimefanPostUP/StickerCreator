@@ -81,6 +81,14 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
     /** Base with the blur halo around lines removed ("crisp black lines"). */
     private var crispKey: Any? = null
     private var crispBmp: Bitmap? = null
+    private var crispMat: Mat? = null
+    /** Correction layer (Retouch tab) over the colors and over the ink source. */
+    private val baseRetouch = Retouch.Cache()
+    private val inkRetouch = Retouch.Cache()
+    /** Edge fix over the colors and the ink source, and its local strength painting. */
+    private val baseEdge = EdgeFix.Cache()
+    private val inkEdge = EdgeFix.Cache()
+    private val edgeComposer = InkBiasComposer()
 
     private var ctxKey: Any? = null
     private var ctx: Segmentation.Context? = null
@@ -290,14 +298,48 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
                 val core = CrispInk.core(inkMat!!, thrQ / 100f, biasMat)
                 val clean = CrispInk.removeHalo(baseMat!!, core, haloPx)
                 crispBmp = LinearColor.rgb8ToBitmap(clean)
-                core.release(); clean.release()
+                core.release()
+                crispMat?.release()
+                crispMat = clean
                 crispKey = hk
             }
             crispBmp!!
         } else {
             base!!
         }
-        return PreparedLayers(shown, maskBmp!!, borderBmp!!, ink!!, biasBmp, innerBmp, removed)
+
+        // 8. correction layer: retouch strokes over the colors and the ink source
+        var shownOut = shown
+        var inkOut = ink!!
+        val crisp = s.crispInk && s.mode != RenderMode.LINE_ART
+        var baseSrc: Mat = if (crisp) crispMat!! else baseMat!!
+        var baseSrcKey: Any? = if (crisp) listOf("crisp", crispKey) else listOf("base", bk)
+        var inkSrc: Mat = inkMat!!
+        var inkSrcKey: Any? = ik
+        if (doc.retouch.isNotEmpty()) {
+            shownOut = baseRetouch.get(baseSrcKey, baseSrc, doc.retouch)
+            baseSrc = baseRetouch.mat!!
+            baseSrcKey = listOf(baseSrcKey, doc.retouch)
+            if (needsInk) {
+                inkOut = inkRetouch.get(inkSrcKey, inkSrc, doc.retouch)
+                inkSrc = inkRetouch.mat!!
+                inkSrcKey = listOf(inkSrcKey, doc.retouch)
+            }
+        }
+
+        // 9. edge fix: recolor / soften the pixels along the cut edge (outer and holes)
+        if (s.edgeFix) {
+            val bias = edgeComposer.compose(globalCtx, ctxKey!!, doc.edgeOps)
+            val ek = listOf(maskKey, s.edgeOuter, s.edgeInnerStyle, ctxKey, doc.edgeOps)
+            val m = mask!!
+            val bs = baseSrc
+            shownOut = baseEdge.get(listOf(baseSrcKey, ek)) { EdgeFix.apply(bs, m, s, bias) }
+            if (needsInk) {
+                val isrc = inkSrc
+                inkOut = inkEdge.get(listOf(inkSrcKey, ek)) { EdgeFix.apply(isrc, m, s, bias) }
+            }
+        }
+        return PreparedLayers(shownOut, maskBmp!!, borderBmp!!, inkOut, biasBmp, innerBmp, removed)
     }
 
     /** The selection outline as closed polygons in normalized coordinates (x,y pairs). */
@@ -354,7 +396,8 @@ class StickerPipeline(source: Bitmap) : AutoCloseable {
         if (inkOwned) inkMat?.release()
         origRgb8?.release(); inkComposer.close()
         flat?.release(); flatRgb8?.release(); simple?.release(); mask?.release(); maskFlat.release()
-        cleanupRaw?.release()
+        cleanupRaw?.release(); crispMat?.release()
+        baseRetouch.close(); inkRetouch.close(); edgeComposer.close()
         ctx?.close(); composer.close()
         opContexts.values.forEach { it.close() }
         opContexts.clear()

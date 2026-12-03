@@ -46,7 +46,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,6 +61,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextRange
@@ -73,6 +74,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.subspace.stickercreator.data.AppPrefs
 import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.abs
@@ -120,8 +122,11 @@ fun ColorPickerPanel(
     var sat by remember(request, current) { mutableStateOf(init[1]) }
     var v by remember(request, current) { mutableStateOf(init[2]) }
     var color by remember(request, current) { mutableIntStateOf(current) }
-    var view by rememberSaveable { mutableStateOf(PickerView.WHEEL) }
-    var channels by rememberSaveable { mutableStateOf(ChannelSet.RGB) }
+    // wheel / sliders and the slider channels are remembered across projects
+    val app = AppPrefs.get(LocalContext.current)
+    val prefs by app.settings.collectAsState()
+    val view = PickerView.entries.getOrElse(prefs.colorPickerView) { PickerView.WHEEL }
+    val channels = ChannelSet.entries.getOrElse(prefs.colorPickerChannels) { ChannelSet.RGB }
     val drag = remember { Animatable(0f) }
     val scope = rememberCoroutineScope()
     val closeDistance = with(LocalDensity.current) { 80.dp.toPx() }
@@ -166,7 +171,7 @@ fun ColorPickerPanel(
                 SingleChoiceSegmentedButtonRow(Modifier.width(170.dp).height(32.dp)) {
                     PickerView.entries.forEachIndexed { i, pv ->
                         SegmentedButton(
-                            selected = view == pv, onClick = { view = pv },
+                            selected = view == pv, onClick = { app.update { it.copy(colorPickerView = pv.ordinal) } },
                             shape = SegmentedButtonDefaults.itemShape(i, PickerView.entries.size), icon = {},
                         ) { Text(pv.label, fontSize = 11.sp) }
                     }
@@ -198,7 +203,7 @@ fun ColorPickerPanel(
                     SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().height(30.dp)) {
                         ChannelSet.entries.forEachIndexed { i, cs ->
                             SegmentedButton(
-                                selected = channels == cs, onClick = { channels = cs },
+                                selected = channels == cs, onClick = { app.update { it.copy(colorPickerChannels = cs.ordinal) } },
                                 shape = SegmentedButtonDefaults.itemShape(i, ChannelSet.entries.size), icon = {},
                             ) { Text(cs.label, fontSize = 11.sp) }
                         }

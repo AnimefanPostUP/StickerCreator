@@ -67,6 +67,8 @@ data class SelectionOp(
     val gapClose: Float? = null,
     /** Refine brush optimized for lines: masks the line under it and repairs its edge. */
     val lines: Boolean = false,
+    /** Outline cleanup: also clean the edges of holes inside the selection (not just the outside). */
+    val inner: Boolean = false,
     /** Outline cleanup: areas painted here are kept even if the cleanup would remove them. */
     val protect: List<BrushStroke> = emptyList(),
 ) {
@@ -122,6 +124,37 @@ data class InkOp(
     val softness: Float = 0.6f,
 )
 
+/** Retouch (correction layer) brushes. */
+@Serializable
+enum class RetouchTool(val label: String) {
+    /** Heals specks / dust / blemishes from the surroundings. */
+    REPAIR("Repair"),
+    /** Not a stroke tool of its own: selects the edge fix (its brush paints [EditorDoc.edgeOps]). */
+    EDGES("Edges"),
+    SHARPEN("Sharpen"),
+    BLUR("Blur"),
+    /** Paints a color. */
+    PAINT("Brush"),
+    /** Removes earlier retouching under the brush (back to the uncorrected image). */
+    ERASE("Erase"),
+}
+
+/**
+ * One retouch stroke on the correction layer, applied on top of the processed colors (and the
+ * ink layer) in order.
+ * [strength] 0..1 (repair: how faint a speck still gets removed), [softness] 0..1 edge feather,
+ * [smart] repair: only marks entirely inside the brush (lines crossing it are kept).
+ */
+@Serializable
+data class RetouchOp(
+    val tool: RetouchTool,
+    val stroke: BrushStroke,
+    val strength: Float = 0.6f,
+    val softness: Float = 0.4f,
+    val colorArgb: Int = -1,
+    val smart: Boolean = true,
+)
+
 /** Complete, serializable editor state; the undo/redo history is a list of these. */
 @Serializable
 data class EditorDoc(
@@ -129,4 +162,14 @@ data class EditorDoc(
     val ops: List<SelectionOp> = emptyList(),
     /** Local ink sensitivity painting (Ink tab), applied in order. */
     val inkOps: List<InkOp> = emptyList(),
-)
+    /** Retouch tab: correction layer strokes, applied in order. */
+    val retouch: List<RetouchOp> = emptyList(),
+    /** Retouch tab, edge fix: local strength painting (stronger / weaker / reset), applied in order. */
+    val edgeOps: List<InkOp> = emptyList(),
+) {
+    /** What is rendered: switched-off effects neutral, retouching dropped when its tab is off. */
+    fun effective(): EditorDoc = copy(
+        settings = settings.effective(),
+        retouch = if (settings.isOn(Fx.RETOUCH)) retouch else emptyList(),
+    )
+}
