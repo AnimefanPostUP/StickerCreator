@@ -35,7 +35,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AutoAwesomeMotion
 import androidx.compose.material.icons.filled.BurstMode
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.PhotoCamera
@@ -82,13 +81,11 @@ import com.subspace.stickercreator.data.AppPrefs
 import com.subspace.stickercreator.data.PresetRepository
 import com.subspace.stickercreator.ui.common.GeneralSettings
 import com.subspace.stickercreator.ui.common.HoverPanel
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
@@ -105,6 +102,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import kotlin.math.roundToInt
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -146,6 +147,7 @@ fun HomeScreen(
     // "new sticker" panel hanging from the top; slid up it is just the "Scan New" button
     var newOpen by remember { mutableStateOf(prefs.getBoolean("newOpen", true)) }
     fun setNewOpen(v: Boolean) { newOpen = v; prefs.edit().putBoolean("newOpen", v).apply() }
+    var help by remember { mutableStateOf<HelpTopic?>(null) }
     // app-wide settings (editor resolution, saving, preset for new projects)
     var settingsOpen by remember { mutableStateOf(false) }
     val appPrefs = remember { AppPrefs.get(ctx) }
@@ -180,9 +182,14 @@ fun HomeScreen(
         }
     }
 
+    // open panel: the bar takes the panel's color, so both read as one sheet hanging from the top
+    val barColor by animateColorAsState(
+        if (newOpen) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.surface, label = "bar",
+    )
     Scaffold(
         topBar = {
             TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = barColor, scrolledContainerColor = barColor),
                 title = {
                     // long-press: hidden camera access test (debug)
                     Text(
@@ -204,29 +211,20 @@ fun HomeScreen(
         Box(Modifier.fillMaxSize().padding(pad)) {
             Column(Modifier.fillMaxSize()) {
                 TopDropPanel(open = newOpen, onOpenChange = ::setNewOpen) {
-                    ActionCard(Icons.Filled.PhotoCamera, "Photo", "One photo (lens + angle corrected), then cut out and edit. You can add more shots later.", onQuickPhoto)
-                    ActionCard(Icons.Filled.PhotoLibrary, "Import from gallery", "Edit a photo you already took.") {
-                        picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    SectionTitle("Capture") { help = HelpTopic.CAPTURE }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ModeButton(Icons.Filled.PhotoCamera, "Single", "One photo", Modifier.weight(1f), onQuickPhoto)
+                        ModeButton(Icons.Filled.BurstMode, "Multi", "Burst, merged", Modifier.weight(1f), onBurst)
                     }
-                    ActionCard(
-                        Icons.Filled.Videocam, "Video (assemble from frames)",
-                        "Pick a short, steady video of the drawing: the sharpest frames are aligned and merged " +
-                            "into one sharper, less noisy picture.",
-                    ) {
-                        videoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+                    SectionTitle("Import") { help = HelpTopic.IMPORT }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ModeButton(Icons.Filled.PhotoLibrary, "Gallery", "A photo", Modifier.weight(1f)) {
+                            picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        }
+                        ModeButton(Icons.Filled.Videocam, "Video", "Frames, merged", Modifier.weight(1f)) {
+                            videoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+                        }
                     }
-                    ActionCard(
-                        Icons.Filled.BurstMode, "Detail burst (high resolution)",
-                        "Hold still while a fast series of frames is taken; they are merged into one sharper, " +
-                            "higher-resolution, low-noise picture. Remove glare afterwards from the editor.",
-                        onBurst,
-                    )
-                    ActionCard(
-                        Icons.Filled.AutoAwesomeMotion, "Remove glare (multiple lights)",
-                        "Reference shot first, then shots with the light or angle changed. Wherever the reference " +
-                            "shows a reflection, the clean shots replace it.",
-                        onScan,
-                    )
                 }
                 if (projects.isNotEmpty()) {
                     Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -368,6 +366,19 @@ fun HomeScreen(
         )
     }
 
+    help?.let { t ->
+        AlertDialog(
+            onDismissRequest = { help = null },
+            title = { Text(t.title) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    t.modes.forEach { m -> HelpMode(m) }
+                }
+            },
+            confirmButton = { TextButton(onClick = { help = null }) { Text("OK") } },
+        )
+    }
+
     probeResult?.let { r ->
         AlertDialog(
             onDismissRequest = { probeResult = null },
@@ -394,15 +405,85 @@ fun HomeScreen(
     }
 }
 
+private class HelpMode(val name: String, val text: String, val pros: List<String>, val cons: List<String>)
+
+private enum class HelpTopic(val title: String, val modes: List<HelpMode>) {
+    CAPTURE(
+        "Capture",
+        listOf(
+            HelpMode(
+                "Single",
+                "Takes one photo with the camera; lens distortion and the viewing angle are corrected. " +
+                    "You can add more shots to the project later (e.g. to remove glare).",
+                pros = listOf("Fast: one tap", "Works handheld, also in poor light"),
+                cons = listOf("Detail and noise as the camera delivers them", "Glare stays unless you add more shots"),
+            ),
+            HelpMode(
+                "Multi",
+                "Takes a fast series of frames while you hold still and merges them into one sharper, " +
+                    "higher-resolution, low-noise picture. Glare can be removed afterwards in the editor.",
+                pros = listOf("Most detail and the least noise", "Clean lines for large stickers"),
+                cons = listOf("Hold the phone still for a moment", "Takes a little longer to process"),
+            ),
+        ),
+    ),
+    IMPORT(
+        "Import",
+        listOf(
+            HelpMode(
+                "Gallery",
+                "Opens a photo you already took and starts a new project with it.",
+                pros = listOf("Any existing photo", "No camera needed"),
+                cons = listOf("No lens / angle correction from the capture", "Quality depends on the photo"),
+            ),
+            HelpMode(
+                "Video",
+                "Pick a short, steady video of the drawing: the sharpest frames are aligned and merged into " +
+                    "one sharper, less noisy picture.",
+                pros = listOf("Good detail from an ordinary video (4K is best)", "Frames with blur are skipped"),
+                cons = listOf("The video must be steady", "Processing takes a while"),
+            ),
+        ),
+    ),
+}
+
 @Composable
-private fun ActionCard(icon: ImageVector, title: String, text: String, onClick: () -> Unit) {
-    Card(Modifier.fillMaxWidth().clickable(onClick = onClick)) {
-        Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(icon, null, modifier = Modifier.size(32.dp))
-            Spacer(Modifier.width(14.dp))
+private fun HelpMode(m: HelpMode) {
+    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text(m.name, style = MaterialTheme.typography.titleSmall)
+        Text(m.text, fontSize = 12.sp, lineHeight = 15.sp)
+        m.pros.forEach { Point("+", it, MaterialTheme.colorScheme.primary) }
+        m.cons.forEach { Point("–", it, MaterialTheme.colorScheme.error) }
+    }
+}
+
+@Composable
+private fun Point(sign: String, text: String, color: androidx.compose.ui.graphics.Color) {
+    Row {
+        Text(sign, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = color, modifier = Modifier.width(14.dp))
+        Text(text, fontSize = 12.sp, lineHeight = 15.sp)
+    }
+}
+
+@Composable
+private fun SectionTitle(text: String, onHelp: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(text, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(start = 2.dp))
+        IconButton(onClick = onHelp, modifier = Modifier.size(32.dp)) {
+            Icon(Icons.AutoMirrored.Filled.HelpOutline, "What is this?", modifier = Modifier.size(18.dp))
+        }
+    }
+}
+
+@Composable
+private fun ModeButton(icon: ImageVector, label: String, sub: String, modifier: Modifier, onClick: () -> Unit) {
+    Card(modifier.clickable(onClick = onClick)) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(icon, null, modifier = Modifier.size(28.dp))
+            Spacer(Modifier.width(10.dp))
             Column {
-                Text(title, style = MaterialTheme.typography.titleMedium)
-                Text(text, style = MaterialTheme.typography.bodySmall)
+                Text(label, style = MaterialTheme.typography.titleMedium)
+                Text(sub, style = MaterialTheme.typography.bodySmall, maxLines = 1)
             }
         }
     }
@@ -418,17 +499,16 @@ private val COLUMN_MODES = listOf(1, 3, 4, 5)
 @Composable
 private fun TopDropPanel(open: Boolean, onOpenChange: (Boolean) -> Unit, content: @Composable ColumnScope.() -> Unit) {
     val drag = remember { Animatable(0f) }
+    val pull = remember { Animatable(0f) }
     val scope = rememberCoroutineScope()
     val threshold = with(LocalDensity.current) { 60.dp.toPx() }
-    AnimatedContent(
-        targetState = open,
-        transitionSpec = {
-            (expandVertically(expandFrom = Alignment.Top) + fadeIn()) togetherWith
-                (shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut())
-        },
-        label = "newPanel",
-    ) { isOpen ->
-        if (isOpen) {
+    LaunchedEffect(open) { drag.snapTo(0f); pull.snapTo(0f) }
+    Column(Modifier.fillMaxWidth()) {
+        AnimatedVisibility(
+            visible = open,
+            enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
+            exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(),
+        ) {
             Surface(
                 shape = RoundedCornerShape(bottomStart = 18.dp, bottomEnd = 18.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -439,11 +519,11 @@ private fun TopDropPanel(open: Boolean, onOpenChange: (Boolean) -> Unit, content
                         rememberDraggableState { d -> scope.launch { drag.snapTo((drag.value + d).coerceAtMost(0f)) } },
                         Orientation.Vertical,
                         onDragStopped = {
-                            if (drag.value < -threshold) { onOpenChange(false); drag.snapTo(0f) } else drag.animateTo(0f)
+                            if (drag.value < -threshold) onOpenChange(false) else drag.animateTo(0f)
                         },
                     ),
             ) {
-                Column(Modifier.padding(horizontal = 12.dp).padding(top = 4.dp)) {
+                Column(Modifier.padding(horizontal = 12.dp).padding(top = 10.dp)) {
                     Column(
                         Modifier.fillMaxWidth().heightIn(max = 430.dp).verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -461,15 +541,20 @@ private fun TopDropPanel(open: Boolean, onOpenChange: (Boolean) -> Unit, content
                     }
                 }
             }
-        } else {
+        }
+        AnimatedVisibility(
+            visible = !open,
+            enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
+            exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(),
+        ) {
             Box(
-                Modifier.fillMaxWidth().padding(top = 4.dp)
+                Modifier.fillMaxWidth().padding(top = 6.dp)
                     .draggable(
-                        rememberDraggableState { d -> scope.launch { drag.snapTo((drag.value + d).coerceAtLeast(0f)) } },
+                        rememberDraggableState { d -> scope.launch { pull.snapTo((pull.value + d).coerceAtLeast(0f)) } },
                         Orientation.Vertical,
                         onDragStopped = {
-                            if (drag.value > threshold / 2) onOpenChange(true)
-                            drag.snapTo(0f)
+                            if (pull.value > threshold / 2) onOpenChange(true)
+                            pull.snapTo(0f)
                         },
                     ),
                 contentAlignment = Alignment.Center,

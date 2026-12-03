@@ -70,6 +70,9 @@ class BurstViewModel(app: Application) : AndroidViewModel(app) {
         val box: CropRect? = null,
         /** Upright width / height of the camera image (for the box overlay). */
         val aspect: Float = 0.75f,
+        /** Upright pixel size of the camera image (0 = not known yet). */
+        val imageW: Int = 0,
+        val imageH: Int = 0,
     )
 
     private val prefs = app.getSharedPreferences("burst", Context.MODE_PRIVATE)
@@ -157,10 +160,15 @@ class BurstViewModel(app: Application) : AndroidViewModel(app) {
                 if (_ui.value.manualBox) {
                     rig.unlock3A()
                     _ui.update {
-                        it.copy(phase = Phase.ADJUST, targetPreview = preview, box = suggestion, aspect = aspect, captured = 1, message = "")
+                        it.copy(
+                            phase = Phase.ADJUST, targetPreview = preview, box = suggestion, aspect = aspect, captured = 1, message = "",
+                            imageW = loader!!.uprightW, imageH = loader!!.uprightH,
+                        )
                     }
                 } else {
-                    _ui.update { it.copy(box = suggestion ?: CropRect.FULL, aspect = aspect, captured = 1) }
+                    _ui.update {
+                        it.copy(box = suggestion ?: CropRect.FULL, aspect = aspect, captured = 1, imageW = loader!!.uprightW, imageH = loader!!.uprightH)
+                    }
                     runBurst(rig, motion, relock = false)
                 }
             } catch (e: Throwable) {

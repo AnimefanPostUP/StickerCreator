@@ -1,5 +1,10 @@
 package com.subspace.stickercreator.ui.common
 
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.unit.Dp
+import com.subspace.stickercreator.scan.Project
+import kotlin.math.max
+import kotlin.math.roundToInt
 import android.graphics.Bitmap
 import android.os.SystemClock
 import androidx.compose.foundation.background
@@ -123,6 +128,7 @@ fun CameraPane(
     CameraPermissionGate {
         Box(Modifier.fillMaxSize().background(Color.Black)) {
             CameraView(Modifier.fillMaxSize(), highQuality = true, lensSwitchEnabled = !shooting && !busy) { rig = it }
+            CameraScrims()
 
             Column(Modifier.statusBarsPadding().padding(8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -144,6 +150,18 @@ fun CameraPane(
                     color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp,
                     modifier = Modifier.padding(start = 12.dp, top = 2.dp),
                 )
+                rig?.uprightResolution()?.let { (w, h) ->
+                    val keep = Project.PROJECT_MAX
+                    val kept = if (max(w, h) > keep) {
+                        val s = keep.toFloat() / max(w, h)
+                        px((w * s).roundToInt(), (h * s).roundToInt())
+                    } else px(w, h)
+                    Text(
+                        "Photo ${px(w, h)} px  ·  kept ≤ $kept px (crop next: shown there)",
+                        color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp,
+                        modifier = Modifier.padding(start = 12.dp, top = 2.dp),
+                    )
+                }
                 error?.let { Text(it, color = Color(0xFFFF8A80), fontSize = 12.sp, modifier = Modifier.padding(12.dp)) }
             }
 
@@ -167,6 +185,26 @@ fun CameraPane(
                 Spacer(Modifier.width(96.dp))
             }
         }
+    }
+}
+
+/**
+ * Dark gradients at the top and bottom of a camera preview, so the white text and controls stay
+ * readable over bright paper.
+ */
+@Composable
+fun CameraScrims(top: Dp = 280.dp, bottom: Dp = 240.dp) {
+    Box(Modifier.fillMaxSize()) {
+        Box(
+            Modifier.align(Alignment.TopCenter).fillMaxWidth().height(top).background(
+                Brush.verticalGradient(0f to Color.Black.copy(alpha = 0.75f), 0.55f to Color.Black.copy(alpha = 0.45f), 1f to Color.Transparent),
+            ),
+        )
+        Box(
+            Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(bottom).background(
+                Brush.verticalGradient(0f to Color.Transparent, 0.5f to Color.Black.copy(alpha = 0.4f), 1f to Color.Black.copy(alpha = 0.7f)),
+            ),
+        )
     }
 }
 

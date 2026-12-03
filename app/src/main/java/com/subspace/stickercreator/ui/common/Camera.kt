@@ -275,6 +275,15 @@ private suspend fun bindBackCamera(
     return CameraRig(capture, lens, ContextCompat.getMainExecutor(ctx), camera, lenses, chosen?.key)
 }
 
+/** Upright size (w, h) of the photos this rig takes, or null before the camera is ready. */
+fun CameraRig.uprightResolution(): Pair<Int, Int>? = imageCapture.resolutionInfo?.let { info ->
+    val s = info.resolution
+    if (info.rotationDegrees % 180 == 90) s.height to s.width else s.width to s.height
+}
+
+/** "4000 × 3000" */
+fun px(w: Int, h: Int) = "$w × $h"
+
 /** Captures into memory. @return sensor-oriented bitmap and the clockwise rotation to make it upright. */
 suspend fun CameraRig.captureBitmap(): Pair<Bitmap, Int> = suspendCancellableCoroutine { cont ->
     imageCapture.takePicture(executor, object : ImageCapture.OnImageCapturedCallback() {

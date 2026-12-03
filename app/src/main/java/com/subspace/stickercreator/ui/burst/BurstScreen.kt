@@ -1,5 +1,11 @@
 package com.subspace.stickercreator.ui.burst
 
+import com.subspace.stickercreator.ui.common.CameraScrims
+import com.subspace.stickercreator.ui.common.px
+import com.subspace.stickercreator.ui.common.uprightResolution
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.material3.Switch
@@ -93,6 +99,11 @@ fun BurstScreen(onDone: (projectId: String) -> Unit, onBack: () -> Unit, vm: Bur
                 onApply = { _, rect -> vm.confirmBox(rect) },
                 onSkip = { vm.confirmBox(CropRect.FULL) },
                 title = "Target box: only this area is processed",
+                sourceSize = ui.imageW to ui.imageH,
+                resultInfo = { cw, ch ->
+                    val s = min(ui.upscale.toDouble(), Project.BURST_MAX.toDouble() / max(1, max(cw, ch))).coerceAtLeast(1.0)
+                    "result ${px((cw * s).roundToInt(), (ch * s).roundToInt())} px"
+                },
                 applyLabel = "Use box",
                 skipLabel = "Whole image",
                 allowRotate = false,
@@ -102,6 +113,7 @@ fun BurstScreen(onDone: (projectId: String) -> Unit, onBack: () -> Unit, vm: Bur
         Box(Modifier.fillMaxSize().background(Color.Black)) {
             if (ui.phase != BurstViewModel.Phase.PROCESSING) {
                 CameraView(Modifier.fillMaxSize(), highQuality = false, lensSwitchEnabled = ui.phase == BurstViewModel.Phase.READY) { rig = it }
+                CameraScrims(top = 340.dp)
             }
             // target box over the preview (preview is FIT_CENTER, same aspect as the photos)
             val box = ui.box
@@ -134,6 +146,25 @@ fun BurstScreen(onDone: (projectId: String) -> Unit, onBack: () -> Unit, vm: Bur
                         "glare is removed afterwards with \"Remove glare\".",
                     color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 12.dp),
                 )
+                // resolution: photo, target box and the merged result
+                run {
+                    val (w, h) = if (ui.imageW > 0) ui.imageW to ui.imageH else rig?.uprightResolution() ?: (0 to 0)
+                    val box = ui.box
+                    val text = when {
+                        w == 0 -> null
+                        box == null || ui.imageW == 0 ->
+                            "Photo ${px(w, h)} px  ·  result: box × ${ui.upscale} (≤ ${Project.BURST_MAX} px)"
+                        else -> {
+                            val bw = ((box.r - box.l) * w).roundToInt()
+                            val bh = ((box.b - box.t) * h).roundToInt()
+                            val s = min(ui.upscale.toDouble(), Project.BURST_MAX.toDouble() / max(1, max(bw, bh))).coerceAtLeast(1.0)
+                            "Photo ${px(w, h)}  ·  box ${px(bw, bh)}  →  result ${px((bw * s).roundToInt(), (bh * s).roundToInt())} px"
+                        }
+                    }
+                    if (text != null) {
+                        Text(text, color = Color.White.copy(alpha = 0.85f), fontSize = 11.sp, modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 4.dp))
+                    }
+                }
                 if (ui.phase == BurstViewModel.Phase.READY) {
                     Row(
                         Modifier.padding(start = 12.dp, end = 12.dp, top = 12.dp),

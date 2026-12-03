@@ -1,5 +1,7 @@
 package com.subspace.stickercreator.ui.common
 
+import kotlin.math.roundToInt
+import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.ui.graphics.StrokeCap
 import android.graphics.Bitmap
@@ -91,6 +93,10 @@ fun CropPane(
     applyLabel: String = "Apply",
     skipLabel: String = "Skip",
     allowRotate: Boolean = true,
+    /** Real pixel size of [bitmap] (it may be a preview); null = the bitmap's own size. */
+    sourceSize: Pair<Int, Int>? = null,
+    /** Extra text after the crop size, e.g. the size of a result made from it. */
+    resultInfo: ((cropW: Int, cropH: Int) -> String)? = null,
 ) {
     val preview = remember(bitmap) { BitmapIO.scaleToMax(bitmap, 1600) }
     var turns by remember { mutableIntStateOf(0) }
@@ -112,8 +118,20 @@ fun CropPane(
             title,
             style = MaterialTheme.typography.titleMedium,
             color = Color.White,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp),
         )
+        run {
+            val (sw, sh) = sourceSize?.takeIf { it.first > 0 } ?: (bitmap.width to bitmap.height)
+            // size of the (rotated) image and of the crop in real pixels
+            val (rw, rh) = if (turns % 2 != 0) sh to sw else sw to sh
+            val cw = ((crop.r - crop.l) * rw).roundToInt()
+            val ch = ((crop.b - crop.t) * rh).roundToInt()
+            Text(
+                "Image ${px(rw, rh)} px  ·  cropped ${px(cw, ch)} px" + (resultInfo?.let { "  ·  " + it(cw, ch) } ?: ""),
+                color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp,
+                modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp, top = 2.dp),
+            )
+        }
         var size by remember { mutableStateOf(IntSize.Zero) }
         val density = LocalDensity.current.density
         val handlePx = 40f * density
