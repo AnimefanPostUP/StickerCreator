@@ -6,6 +6,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -25,7 +26,6 @@ import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.AddAPhoto
 import androidx.compose.material.icons.filled.RestartAlt
-import androidx.compose.material.icons.filled.Rotate90DegreesCcw
 import androidx.compose.material.icons.filled.Rotate90DegreesCw
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.BlurLinear
@@ -129,7 +129,7 @@ import com.subspace.stickercreator.ui.common.ColorRow
 import com.subspace.stickercreator.ui.common.HoverPanel
 import androidx.compose.ui.text.font.FontWeight
 import com.subspace.stickercreator.ui.common.CompactSlider
-import com.subspace.stickercreator.ui.common.ExportSizeSetting
+import com.subspace.stickercreator.ui.common.ExportSettings
 import com.subspace.stickercreator.ui.common.CompactToggle
 import com.subspace.stickercreator.ui.common.LocalDoubleTapReset
 import com.subspace.stickercreator.ui.common.SectionDivider
@@ -303,7 +303,7 @@ fun EditorScreen(
                     ui.exportedUri?.let { uri ->
                         IconButton(onClick = {
                             val send = Intent(Intent.ACTION_SEND).apply {
-                                type = "image/png"
+                                type = ui.exportedMime
                                 putExtra(Intent.EXTRA_STREAM, uri)
                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                             }
@@ -327,7 +327,7 @@ fun EditorScreen(
                     if (ui.exporting) {
                         CircularProgressIndicator(Modifier.size(24.dp).padding(end = 4.dp))
                     } else {
-                        IconButton(onClick = { saveDialog = true }, enabled = ui.preview != null && !ui.exporting && !cleanup) { Icon(Icons.Filled.Save, "Save PNG") }
+                        IconButton(onClick = { saveDialog = true }, enabled = ui.preview != null && !ui.exporting && !cleanup) { Icon(Icons.Filled.Save, "Save sticker") }
                     }
                 },
             )
@@ -364,7 +364,7 @@ fun EditorScreen(
                     showStepOutline = tab == EditorTab.SELECT && !cleanup,
                     brushPreview = brushPreview,
                     rotation = ui.doc.rotation,
-                    onRotate = if (rotateOpen && !cleanup) { deg, final -> vm.setRotation(snapRotation(deg), final) } else null,
+                    onRotate = if (rotateOpen && !cleanup) { deg, final -> vm.setRotation(snapRotation(deg, prefs), final) } else null,
                     onPick = eyedrop?.let { r ->
                         { n ->
                             vm.sampleColor(n.x, n.y)?.let { c ->
@@ -627,7 +627,7 @@ fun EditorScreen(
             visible = rotateOpen && !cleanup,
             onClose = { rotateOpen = false },
             modifier = Modifier.align(Alignment.BottomCenter),
-            maxContentHeight = 260.dp,
+            maxContentHeight = 320.dp,
             header = {
                 Text("Rotate", fontSize = 16.sp, fontWeight = FontWeight.Medium)
                 Text(
@@ -642,7 +642,7 @@ fun EditorScreen(
                     Text(" Reset", fontSize = 13.sp)
                 }
             },
-        ) { RotatePanel(ui.doc.rotation, vm) }
+        ) { RotatePanel(ui.doc.rotation, vm, prefs) }
         // color picker hovering over the bottom; the preview above stays visible and live
         colorReq?.let { r ->
             ColorPickerPanel(
@@ -676,7 +676,7 @@ fun EditorScreen(
             title = { Text(if (uri != null) "Saved ✓" else "Export failed") },
             text = {
                 Text(
-                    if (uri != null) "${r.width} × ${r.height} px PNG saved to Pictures/StickerCreator."
+                    if (uri != null) "${r.width} × ${r.height} px ${r.format.label} saved to Pictures/StickerCreator."
                     else "The sticker could not be saved: ${r.error}",
                 )
             },
@@ -687,7 +687,7 @@ fun EditorScreen(
                         TextButton(onClick = {
                             vm.clearExportResult()
                             val send = Intent(Intent.ACTION_SEND).apply {
-                                type = "image/png"
+                                type = ui.exportedMime
                                 putExtra(Intent.EXTRA_STREAM, uri)
                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                             }
@@ -696,7 +696,7 @@ fun EditorScreen(
                         TextButton(onClick = {
                             vm.clearExportResult()
                             val view = Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(uri, "image/png")
+                                setDataAndType(uri, ui.exportedMime)
                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                             }
                             runCatching { ctx.startActivity(view) }
@@ -712,13 +712,17 @@ fun EditorScreen(
         AlertDialog(
             onDismissRequest = { saveDialog = false },
             title = { Text("Save sticker") },
-            text = { Column { ExportSizeSetting(prefs, vm.appPrefs, heading = false) } },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    ExportSettings(prefs, vm.appPrefs, heading = false, estimate = { w, sq -> vm.estimateExportPixels(ui, w, sq) })
+                }
+            },
             confirmButton = {
                 TextButton(onClick = {
                     saveDialog = false
                     val w = prefs.exportWidth
                     vm.export(w.takeIf { it > 0 }, prefs.exportSquare, fromEditor = w == -1)
-                }) { Text("Save PNG") }
+                }) { Text("Save ${prefs.exportFormat.label}") }
             },
             dismissButton = { TextButton(onClick = { saveDialog = false }) { Text("Cancel") } },
         )
@@ -748,34 +752,53 @@ private fun EditSettings.withInkColor(c: Int): EditSettings {
     else copy(inkColorArgb = c, inkOverlay = if (inkOverlay == 0f) 1f else inkOverlay, off = off - Fx.INK_OVERLAY)
 }
 
-/** Snaps to the straight angles (0°, ±90°, 180°) when within a few degrees of them. */
-private fun snapRotation(deg: Float): Float {
-    val straight = (deg / 90f).roundToInt() * 90f
-    return if (kotlin.math.abs(deg - straight) < 3f) straight else deg
+/** Increment snapping (app setting): the angle in steps of the chosen size, or free when off. */
+private fun snapRotation(deg: Float, prefs: AppSettings): Float {
+    if (!prefs.rotateSnap || prefs.rotateSnapStep <= 0f) return deg
+    val step = prefs.rotateSnapStep
+    return (deg / step).roundToInt() * step
 }
 
-/** Rotate panel: fine angle, quarter turns, and what the rotation does. */
+/** Rotate panel: fine angle, step buttons, increment snapping, and what the rotation does. */
 @Composable
-private fun RotatePanel(rotation: Float, vm: EditorViewModel) {
+private fun RotatePanel(rotation: Float, vm: EditorViewModel, prefs: AppSettings) {
     CompactSlider(
         "Angle", rotation, -180f..180f, 0f,
-        { v -> vm.setRotation(snapRotation(v), false) }, vm::commit, "%.1f°",
+        { v -> vm.setRotation(snapRotation(v, prefs), false) }, vm::commit, "%.1f°",
         icon = Icons.Filled.Rotate90DegreesCw, track = Tracks.Plain,
     )
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedButton(onClick = { vm.setRotation(rotation - 90f, true) }, modifier = Modifier.weight(1f).height(34.dp)) {
-            Icon(Icons.Filled.Rotate90DegreesCcw, null, Modifier.size(18.dp))
-            Text("  −90°", fontSize = 12.sp)
+    // exact steps (not snapped): counter-clockwise on the left, clockwise on the right
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        listOf(-90f, -20f, -5f, 5f, 20f, 90f).forEach { step ->
+            OutlinedButton(
+                onClick = { vm.setRotation(rotation + step, true) },
+                modifier = Modifier.weight(1f).height(34.dp),
+                contentPadding = PaddingValues(0.dp),
+            ) {
+                Text((if (step > 0) "+" else "−") + "%.0f°".format(kotlin.math.abs(step)), fontSize = 12.sp, maxLines = 1)
+            }
         }
-        OutlinedButton(onClick = { vm.setRotation(rotation + 90f, true) }, modifier = Modifier.weight(1f).height(34.dp)) {
-            Icon(Icons.Filled.Rotate90DegreesCw, null, Modifier.size(18.dp))
-            Text("  +90°", fontSize = 12.sp)
+    }
+    SectionDivider()
+    CompactToggle("Increment snapping", prefs.rotateSnap) { v -> vm.appPrefs.update { it.copy(rotateSnap = v) } }
+    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().height(32.dp)) {
+        val steps = AppSettings.ROTATE_SNAP_STEPS
+        steps.forEachIndexed { i, step ->
+            SegmentedButton(
+                selected = prefs.rotateSnap && prefs.rotateSnapStep == step,
+                // picking a step also switches snapping on
+                onClick = { vm.appPrefs.update { it.copy(rotateSnap = true, rotateSnapStep = step) } },
+                shape = SegmentedButtonDefaults.itemShape(i, steps.size),
+                icon = {},
+                modifier = Modifier.alpha(if (prefs.rotateSnap) 1f else 0.5f),
+            ) { Text("%.0f°".format(step), fontSize = 11.sp, maxLines = 1) }
         }
     }
     Spacer(Modifier.height(4.dp))
     Hint(
-        "Drag on the image with one finger, or twist two fingers, to turn it around its center (it snaps " +
-            "at 0°, 90° and 180°); two fingers also still zoom and pan.",
+        "Drag on the image with one finger, or twist two fingers, to turn it around its center; two fingers " +
+            "also still zoom and pan. Increment snapping moves the angle (gestures and slider) in steps of the " +
+            "chosen size; off = free angle. The buttons always turn by exactly their amount.",
     )
     Hint(
         "The rotation is only shown here: the photo, the cutout and all edits stay as they are, and the " +

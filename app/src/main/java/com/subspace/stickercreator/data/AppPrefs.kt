@@ -27,6 +27,73 @@ enum class PreviewBackground(val label: String) {
 @Serializable
 enum class RemovedPattern(val label: String) { SOLID("Solid"), STRIPES("Stripes"), CHECKER("Checker"), DOTS("Dots") }
 
+/** File format of saved stickers. */
+@Serializable
+enum class ExportFormat(val label: String, val ext: String, val mime: String, val lossy: Boolean, val alpha: Boolean) {
+    PNG("PNG", "png", "image/png", lossy = false, alpha = true),
+    WEBP_LOSSLESS("WebP lossless", "webp", "image/webp", lossy = false, alpha = true),
+    WEBP("WebP", "webp", "image/webp", lossy = true, alpha = true),
+    /** No transparency: always saved on a background (white when none is chosen). */
+    JPEG("JPEG", "jpg", "image/jpeg", lossy = true, alpha = false),
+}
+
+/**
+ * A saving preset: format + quality, optionally also the size ([width] as in
+ * [AppSettings.exportWidth], [square]).
+ */
+data class SavePreset(
+    val label: String,
+    val format: ExportFormat,
+    val quality: Int = 100,
+    val width: Int? = null,
+    val square: Boolean? = null,
+) {
+    fun matches(s: AppSettings) = s.exportFormat == format &&
+        (!format.lossy || s.exportQuality == quality) &&
+        (width == null || s.exportWidth == width) && (square == null || s.exportSquare == square)
+
+    fun applyTo(s: AppSettings) = s.copy(
+        exportFormat = format,
+        exportQuality = if (format.lossy) quality else s.exportQuality,
+        exportWidth = width ?: s.exportWidth,
+        exportSquare = square ?: s.exportSquare,
+    )
+
+    companion object {
+        val ALL = listOf(
+            SavePreset("PNG · lossless", ExportFormat.PNG),
+            SavePreset("WebP · lossless", ExportFormat.WEBP_LOSSLESS),
+            SavePreset("WebP · high (90)", ExportFormat.WEBP, 90),
+            SavePreset("WebP · small (75)", ExportFormat.WEBP, 75),
+            SavePreset("JPEG · 90", ExportFormat.JPEG, 90),
+            SavePreset("Messenger sticker (512² WebP)", ExportFormat.WEBP, 80, width = 512, square = true),
+        )
+    }
+}
+
+/**
+ * Very rough file size (bytes) of a [w] × [h] sticker: typical bytes per pixel of drawn stickers
+ * (transparent margins compress well, a background costs more), meant as an order of magnitude.
+ */
+fun estimateFileBytes(w: Int, h: Int, format: ExportFormat, quality: Int, background: Boolean): Long {
+    val q = (quality.coerceIn(0, 100) / 100f).let { it * it * it * it }
+    val bg = background || !format.alpha
+    val bpp = when (format) {
+        ExportFormat.PNG -> if (bg) 2.0f else 1.3f
+        ExportFormat.WEBP_LOSSLESS -> if (bg) 1.3f else 0.85f
+        ExportFormat.WEBP -> 0.04f + 0.32f * q + if (bg) 0.03f else 0.05f
+        ExportFormat.JPEG -> 0.1f + 0.55f * q
+    }
+    return (w.toLong() * h * bpp).toLong()
+}
+
+/** "≈ 340 KB" / "≈ 1.4 MB". */
+fun formatBytesRough(b: Long): String = when {
+    b < 10_000 -> "≈ ${maxOf(1, b / 1000)} KB"
+    b < 1_000_000 -> "≈ ${b / 10_000 * 10} KB"
+    else -> "≈ %.1f MB".format(b / 1_000_000f)
+}
+
 /** Whether the before/after compare is off, a split bar, or both images side by side. */
 enum class CompareMode { OFF, SPLIT, SIDE_BY_SIDE }
 
@@ -67,8 +134,17 @@ data class AppSettings(
     val exportWidth: Int = 1024,
     /** Saving: fit into a transparent square. */
     val exportSquare: Boolean = false,
+    /** Saving: file format, and its quality (0..100, lossy formats only). */
+    val exportFormat: ExportFormat = ExportFormat.PNG,
+    val exportQuality: Int = 90,
+    /** Saving: the preview background ([background]) is drawn behind the sticker. */
+    val exportWithBackground: Boolean = false,
+    /** Editor rotate mode: the angle moves in steps of [rotateSnapStep] degrees (off = free). */
+    val rotateSnap: Boolean = true,
+    val rotateSnapStep: Float = 5f,
 ) {
     companion object {
+        val ROTATE_SNAP_STEPS = listOf(1f, 5f, 15f, 45f, 90f)
         const val DEFAULT_PANEL_HEIGHT = 236f
         /** Always enough room for the settings tab's reset button. */
         const val MIN_PANEL_HEIGHT = 120f

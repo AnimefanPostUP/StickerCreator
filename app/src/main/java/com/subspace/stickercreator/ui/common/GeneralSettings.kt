@@ -1,6 +1,21 @@
 package com.subspace.stickercreator.ui.common
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.draw.alpha
+import com.subspace.stickercreator.data.SavePreset
+import com.subspace.stickercreator.data.estimateFileBytes
+import com.subspace.stickercreator.data.formatBytesRough
+import kotlin.math.roundToInt
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -69,30 +84,101 @@ fun EditorResolutionSetting(prefs: AppSettings, app: AppPrefs) {
     )
 }
 
-/**
- * Sticker size when saving ([AppSettings.exportWidth]: 0 = original, -1 = editor resolution)
- * and square. Also the choice list of the save dialog.
- */
+/** A rounded "tag" bubble (pill): one option of a choice, filled when selected. */
 @Composable
-fun ExportSizeSetting(prefs: AppSettings, app: AppPrefs, heading: Boolean = true) {
+fun Bubble(label: String, selected: Boolean, modifier: Modifier = Modifier, enabled: Boolean = true, onClick: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = if (selected) cs.primaryContainer else cs.surfaceContainerHighest,
+        contentColor = if (selected) cs.onPrimaryContainer else cs.onSurfaceVariant,
+        border = BorderStroke(1.dp, if (selected) cs.primary else cs.outlineVariant),
+        modifier = modifier.alpha(if (enabled) 1f else 0.45f),
+    ) {
+        Text(
+            label, fontSize = 12.sp, maxLines = 1,
+            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+            modifier = Modifier.clickable(enabled = enabled, onClick = onClick).padding(horizontal = 12.dp, vertical = 6.dp),
+        )
+    }
+}
+
+/**
+ * Saving: sticker size ([AppSettings.exportWidth]: 0 = original, -1 = editor resolution) and
+ * square, file format (presets + quality), background, and (with [estimate]: output size in
+ * px for a width / square choice, null = unknown) a rough file size. Also the save dialog.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ExportSettings(
+    prefs: AppSettings,
+    app: AppPrefs,
+    heading: Boolean = true,
+    estimate: ((width: Int, square: Boolean) -> Pair<Int, Int>?)? = null,
+) {
     if (heading) Heading("Saving stickers")
     CompactToggle("Square 1:1 (fitted, transparent fill)", prefs.exportSquare) { v -> app.update { it.copy(exportSquare = v) } }
     Text(
         if (prefs.exportSquare) "Size per side" else "Width (height follows the shape)",
         fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 2.dp),
     )
-    Column {
-        for (w in AppSettings.EXPORT_WIDTHS) {
-            Choice(
-                when {
-                    w == 0 -> "Original (as rendered)"
-                    w == -1 -> "Editor resolution (${prefs.editorResolution} px, instant)"
-                    prefs.exportSquare -> "$w × $w px"
-                    else -> "$w px"
-                },
-                prefs.exportWidth == w,
-            ) { app.update { it.copy(exportWidth = w) } }
+    // fixed sizes as tags in rows, the two "as rendered" sizes underneath each other
+    FlowRow(
+        Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        for (w in AppSettings.EXPORT_WIDTHS.filter { it > 0 }) {
+            Bubble(if (prefs.exportSquare) "$w × $w px" else "$w px", prefs.exportWidth == w) {
+                app.update { it.copy(exportWidth = w) }
+            }
         }
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Bubble("Original (as rendered)", prefs.exportWidth == 0) { app.update { it.copy(exportWidth = 0) } }
+        Bubble("Editor resolution (${prefs.editorResolution} px, instant)", prefs.exportWidth == -1) {
+            app.update { it.copy(exportWidth = -1) }
+        }
+    }
+
+    SectionDivider()
+    Heading("Format")
+    FlowRow(
+        Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        SavePreset.ALL.forEach { p ->
+            Bubble(p.label, p.matches(prefs)) { app.update { p.applyTo(it) } }
+        }
+    }
+    if (prefs.exportFormat.lossy) {
+        // kept locally while dragging, saved when let go
+        var q by remember(prefs.exportQuality) { mutableFloatStateOf(prefs.exportQuality.toFloat()) }
+        CompactSlider(
+            "Quality", q, 10f..100f, 90f,
+            { v -> q = v.roundToInt().toFloat() },
+            { app.update { it.copy(exportQuality = q.roundToInt()) } }, "%.0f",
+        )
+    }
+    CompactToggle("Include preview background (${prefs.background.label})", prefs.exportWithBackground) { v ->
+        app.update { it.copy(exportWithBackground = v) }
+    }
+    Note(
+        "PNG / WebP lossless keep every pixel; lossy WebP is much smaller (transparency kept), JPEG has no " +
+            "transparency (saved on the background, white when it is off). The background is the one " +
+            "chosen in the view options (hold the background button).",
+    )
+    estimate?.let { est ->
+        val q = if (prefs.exportFormat.lossy) prefs.exportQuality else 100
+        val px = est(prefs.exportWidth, prefs.exportSquare)
+        Text(
+            if (px == null) "Estimated file size: unknown (select something first)"
+            else "Output ≈ ${px.first} × ${px.second} px · ${prefs.exportFormat.label} · " +
+                formatBytesRough(estimateFileBytes(px.first, px.second, prefs.exportFormat, q, prefs.exportWithBackground)) +
+                " (very rough)",
+            fontSize = 12.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(top = 4.dp),
+        )
     }
 }
 
@@ -114,7 +200,7 @@ fun AutoPresetSetting(prefs: AppSettings, app: AppPrefs, presets: List<Preset>) 
 fun GeneralSettings(prefs: AppSettings, app: AppPrefs, presets: List<Preset>) {
     EditorResolutionSetting(prefs, app)
     SectionDivider()
-    ExportSizeSetting(prefs, app)
+    ExportSettings(prefs, app)
     SectionDivider()
     AutoPresetSetting(prefs, app, presets)
     SectionDivider()

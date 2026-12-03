@@ -2,6 +2,7 @@ package com.subspace.stickercreator.image
 
 import android.content.ContentValues
 import android.content.Context
+import com.subspace.stickercreator.data.ExportFormat
 import android.graphics.Bitmap
 import android.graphics.ColorSpace
 import android.graphics.ImageDecoder
@@ -56,20 +57,32 @@ object BitmapIO {
     }
 
     /** Saves a transparent PNG to Pictures/StickerCreator and returns its content Uri. */
-    fun exportPngToGallery(ctx: Context, bmp: Bitmap, displayName: String): Uri {
+    /** Saves [bmp] as [format] ([quality] 0..100 for lossy formats) to Pictures/StickerCreator. */
+    fun exportToGallery(ctx: Context, bmp: Bitmap, displayName: String, format: ExportFormat, quality: Int): Uri {
         val resolver = ctx.contentResolver
         val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "$displayName.png")
-            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+            put(MediaStore.Images.Media.DISPLAY_NAME, "$displayName.${format.ext}")
+            put(MediaStore.Images.Media.MIME_TYPE, format.mime)
             put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/StickerCreator")
             put(MediaStore.Images.Media.IS_PENDING, 1)
         }
         val uri = requireNotNull(resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)) {
             "MediaStore insert failed"
         }
-        resolver.openOutputStream(uri).use { out ->
-            requireNotNull(out)
-            bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+        val (cf, q) = when (format) {
+            ExportFormat.PNG -> Bitmap.CompressFormat.PNG to 100
+            ExportFormat.WEBP_LOSSLESS -> Bitmap.CompressFormat.WEBP_LOSSLESS to 100
+            ExportFormat.WEBP -> Bitmap.CompressFormat.WEBP_LOSSY to quality.coerceIn(0, 100)
+            ExportFormat.JPEG -> Bitmap.CompressFormat.JPEG to quality.coerceIn(0, 100)
+        }
+        try {
+            resolver.openOutputStream(uri).use { out ->
+                requireNotNull(out)
+                check(bmp.compress(cf, q, out)) { "Encoding as ${format.label} failed" }
+            }
+        } catch (e: Throwable) {
+            resolver.delete(uri, null, null)
+            throw e
         }
         values.clear()
         values.put(MediaStore.Images.Media.IS_PENDING, 0)

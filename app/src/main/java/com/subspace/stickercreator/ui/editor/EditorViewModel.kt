@@ -12,6 +12,15 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.subspace.stickercreator.data.AppPrefs
 import com.subspace.stickercreator.data.AppSettings
+import com.subspace.stickercreator.data.ExportFormat
+import com.subspace.stickercreator.data.PreviewBackground
+import com.subspace.stickercreator.ui.common.drawPreviewBackground
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
 import com.subspace.stickercreator.data.EditSettings
 import com.subspace.stickercreator.data.SelectTool
 import com.subspace.stickercreator.data.ToolPrefs
@@ -61,7 +70,10 @@ import kotlin.math.min
 class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     /** [uri] null = failed with [error]. */
-    data class ExportResult(val uri: Uri?, val width: Int, val height: Int, val error: String? = null)
+    data class ExportResult(
+        val uri: Uri?, val width: Int, val height: Int, val error: String? = null,
+        val format: ExportFormat = ExportFormat.PNG,
+    )
 
     data class Ui(
         val doc: EditorDoc = EditorDoc(),
@@ -72,6 +84,10 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val processing: Boolean = false,
         val exporting: Boolean = false,
         val exportedUri: Uri? = null,
+        /** MIME type of [exportedUri]. */
+        val exportedMime: String = "image/png",
+        /** Long edge of the photo as saved ("Original" export size), 0 = unknown. */
+        val sourceLongEdge: Int = 0,
         /** Export progress (0..1) and current step while [exporting]. */
         val exportProgress: Float = 0f,
         val exportStep: String = "",
@@ -186,9 +202,15 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    @Volatile private var sourceLong = 0
+
     private suspend fun loadSource(dir: File, version: Int, shots: Int) {
         val result = runCatching {
-            val src = BitmapIO.decode(File(dir, Project.SOURCE), editorResolution())
+            val srcFile = File(dir, Project.SOURCE)
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeFile(srcFile.path, bounds)
+            sourceLong = max(bounds.outWidth, bounds.outHeight)
+            val src = BitmapIO.decode(srcFile, editorResolution())
             mutex.withLock {
                 pipeline?.close()
                 pipeline = StickerPipeline(src)
@@ -202,7 +224,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         }
         result.onSuccess { src ->
             loadedVersion = version
-            _ui.update { it.copy(imageW = src.width, imageH = src.height, shots = shots, original = src) }
+            _ui.update { it.copy(imageW = src.width, imageH = src.height, shots = shots, original = src, sourceLongEdge = sourceLong) }
             requestRender()
         }.onFailure { e -> _ui.update { it.copy(message = "Could not open image: ${e.message}") } }
     }
@@ -490,6 +512,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(exporting = true, exportProgress = 0f, exportStep = "Loading full-resolution image…", exportResult = null) }
         viewModelScope.launch(Dispatchers.Default) {
             val doc = _ui.value.doc
+            val prefs = appPrefs.settings.value
+            val format = prefs.exportFormat
             val workEdge = exportEdge(_ui.value, width, square)
             val t0 = System.nanoTime()
             fun ms() = (System.nanoTime() - t0) / 1_000_000
@@ -560,11 +584,17 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                     width == null || width == trimmed.width -> trimmed
                     else -> scaleTo(trimmed, width, max(1, (trimmed.height.toLong() * width / trimmed.width).toInt()))
                 }
-                size = sized.width to sized.height
-                step(0.93f, "Saving PNG…")
+                // the preview background behind it (formats without transparency: white when off)
+                val final = when {
+                    prefs.exportWithBackground -> withBackground(sized, prefs.background, prefs.customBackgroundArgb)
+                    !format.alpha -> withBackground(sized, PreviewBackground.WHITE, 0)
+                    else -> sized
+                }
+                size = final.width to final.height
+                step(0.93f, "Saving ${format.label}…")
                 val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                val suffix = if (square) "_${sized.width}sq" else width?.let { "_$it" } ?: ""
-                BitmapIO.exportPngToGallery(getApplication(), sized, "sticker_$stamp$suffix")
+                val suffix = if (square) "_${final.width}sq" else width?.let { "_$it" } ?: ""
+                BitmapIO.exportToGallery(getApplication(), final, "sticker_$stamp$suffix", format, prefs.exportQuality)
             }
             result.onSuccess {
                 Log.i(EXPORT_TAG, "saved $it (${ms()} ms)")
@@ -576,9 +606,11 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                     exporting = false,
                     exportProgress = 1f,
                     exportedUri = result.getOrNull() ?: it.exportedUri,
+                    exportedMime = if (result.isSuccess) format.mime else it.exportedMime,
                     exportResult = ExportResult(
                         result.getOrNull(), size.first, size.second,
                         result.exceptionOrNull()?.let { e -> e.message ?: e.javaClass.simpleName },
+                        format,
                     ),
                 )
             }
@@ -592,7 +624,20 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
      * full resolution.
      */
     private fun exportEdge(ui: Ui, width: Int?, square: Boolean): Int {
-        if (width == null || ui.outline.isEmpty() || ui.imageW <= 0 || ui.imageH <= 0) return StickerPipeline.EXPORT_MAX
+        if (width == null) return StickerPipeline.EXPORT_MAX
+        val (rw, rh) = stickerExtent(ui) ?: return StickerPipeline.EXPORT_MAX
+        val extent = if (square) max(rw, rh) else rw
+        val need = width * EXPORT_OVERSAMPLE / extent
+        return need.toInt().coerceIn(MIN_EXPORT_EDGE, StickerPipeline.EXPORT_MAX)
+    }
+
+    /**
+     * The sticker's width and height as fractions of the photo's long edge: from the selection
+     * outline, border and padding included, as the rotated sticker's bounding box (rotation is
+     * applied after rendering). null = nothing selected yet.
+     */
+    private fun stickerExtent(ui: Ui): Pair<Float, Float>? {
+        if (ui.outline.isEmpty() || ui.imageW <= 0 || ui.imageH <= 0) return null
         var x0 = 1f; var y0 = 1f; var x1 = 0f; var y1 = 0f
         for (poly in ui.outline) {
             var i = 0
@@ -602,21 +647,37 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 i += 2
             }
         }
-        if (x1 <= x0 || y1 <= y0) return StickerPipeline.EXPORT_MAX
+        if (x1 <= x0 || y1 <= y0) return null
         val long = max(ui.imageW, ui.imageH).toFloat()
         val short = min(ui.imageW, ui.imageH)
         // sticker extent as a fraction of the photo's long edge, border and padding included
         val border = (ui.doc.settings.effective().toPixels(short).borderPx + 8f) / long
         val w = (x1 - x0) * ui.imageW / long + 2 * border
         val h = (y1 - y0) * ui.imageH / long + 2 * border
-        // the rotated sticker's bounding box (rotation is applied after rendering)
         val rad = Math.toRadians(ui.doc.rotation.toDouble())
         val c = abs(cos(rad)).toFloat(); val s = abs(sin(rad)).toFloat()
-        val rw = w * c + h * s
-        val rh = w * s + h * c
-        val extent = if (square) max(rw, rh) else rw
-        val need = width * EXPORT_OVERSAMPLE / extent
-        return need.toInt().coerceIn(MIN_EXPORT_EDGE, StickerPipeline.EXPORT_MAX)
+        return (w * c + h * s) to (w * s + h * c)
+    }
+
+    /**
+     * Roughly the saved image's size in px for an export [width] (as [AppSettings.exportWidth])
+     * and [square], for the file size estimate. null = not known yet.
+     */
+    fun estimateExportPixels(ui: Ui, width: Int, square: Boolean): Pair<Int, Int>? {
+        val (fw, fh) = stickerExtent(ui) ?: return null
+        val long = when (width) {
+            -1 -> max(ui.imageW, ui.imageH)
+            0 -> if (ui.sourceLongEdge > 0) min(ui.sourceLongEdge, StickerPipeline.EXPORT_MAX) else return null
+            else -> 0
+        }
+        return when {
+            square -> {
+                val side = if (width > 0) width else (max(fw, fh) * long).roundToInt()
+                side to side
+            }
+            width > 0 -> width to max(1, (width * fh / fw).roundToInt())
+            else -> (fw * long).roundToInt() to (fh * long).roundToInt()
+        }
     }
 
     private fun editorResolution() =
@@ -666,6 +727,23 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG or android.graphics.Paint.ANTI_ALIAS_FLAG)
         android.graphics.Canvas(out).drawBitmap(bmp, m, paint)
+        return out
+    }
+
+    /**
+     * [bmp] on the preview background [bg]: the same pattern as on screen, its cells scaled
+     * to the image (about 40 checker cells along the long edge); moving stripes stand still.
+     */
+    private fun withBackground(bmp: Bitmap, bg: PreviewBackground, customArgb: Int): Bitmap {
+        val w = bmp.width; val h = bmp.height
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        CanvasDrawScope().draw(
+            Density(max(w, h) / 480f), LayoutDirection.Ltr, androidx.compose.ui.graphics.Canvas(out.asImageBitmap()),
+            androidx.compose.ui.geometry.Size(w.toFloat(), h.toFloat()),
+        ) {
+            drawPreviewBackground(Rect(0f, 0f, w.toFloat(), h.toFloat()), bg, 0f, Color(customArgb))
+        }
+        android.graphics.Canvas(out).drawBitmap(bmp, 0f, 0f, null)
         return out
     }
 

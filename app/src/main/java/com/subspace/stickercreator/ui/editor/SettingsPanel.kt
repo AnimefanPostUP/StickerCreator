@@ -38,7 +38,7 @@ import com.subspace.stickercreator.ui.common.ColorRow
 import com.subspace.stickercreator.ui.common.AutoPresetSetting
 import com.subspace.stickercreator.ui.common.CompactSlider
 import com.subspace.stickercreator.ui.common.EditorResolutionSetting
-import com.subspace.stickercreator.ui.common.ExportSizeSetting
+import com.subspace.stickercreator.ui.common.ExportSettings
 import com.subspace.stickercreator.ui.common.CompactToggle
 import com.subspace.stickercreator.ui.common.SectionDivider
 import com.subspace.stickercreator.ui.common.Tracks
@@ -106,7 +106,7 @@ internal fun SettingsPanel(
         2 -> {
             AutoPresetSetting(prefs, app, presets)
             SectionDivider()
-            ExportSizeSetting(prefs, app)
+            ExportSettings(prefs, app)
         }
         else -> {
             CompactToggle("Reset sliders with a double tap (hide reset buttons)", prefs.doubleTapReset) { v ->
