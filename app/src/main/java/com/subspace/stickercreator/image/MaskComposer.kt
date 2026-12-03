@@ -66,6 +66,13 @@ class MaskComposer : AutoCloseable {
             return res
         }
         if (op.isCleanupBrush) return brushCleanup(ctx, cur, op)
+        if (op.tool == SelectTool.BRUSH && op.brush == BrushKind.REFINE && op.lines) {
+            // lines: always a repair (specks off, line smoothed), whatever the mode
+            val short = min(ctx.w, ctx.h)
+            val pts = op.points.chunked(2).filter { it.size == 2 }.map { Point(it[0] * ctx.w.toDouble(), it[1] * ctx.h.toDouble()) }
+            val stroke = strokeMask(ctx.w, ctx.h, pts, max(1.0, op.radius * short.toDouble()))
+            return ctx.lineRepair(cur, stroke).also { stroke.release() }
+        }
         val region = region(ctx, op)
         val out = Mat()
         when (op.mode) {
@@ -124,7 +131,9 @@ class MaskComposer : AutoCloseable {
                         BrushKind.PAINT -> stroke
                         BrushKind.ELEMENT -> ctx.elements(stroke).also { stroke.release() }
                         BrushKind.PAPER -> ctx.whiteSpace(stroke).also { stroke.release() }
-                        BrushKind.REFINE -> (if (op.lines) ctx.refineLines(stroke) else ctx.refine(stroke)).also { stroke.release() }
+                        BrushKind.REFINE -> if (op.lines) {
+                            ctx.refineLines(stroke).use { r -> Mat().also { Core.bitwise_and(r.line, stroke, it) } }.also { stroke.release() }
+                        } else ctx.refine(stroke).also { stroke.release() }
                         BrushKind.CLEANUP -> stroke
                     }
                 }

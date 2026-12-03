@@ -104,7 +104,7 @@ private enum class ChannelSet(val label: String) { RGB("RGB"), HSL("HSL"), HSV("
  * Color picker as a panel hovering over the bottom of the screen (the image stays visible).
  * A bar switches between the HSV wheel and channel sliders (RGB / HSL / HSV). Every value has a
  * button on the right; tapping it opens the keyboard to type the exact value (the panel moves
- * up above the keyboard). Changes apply live; Cancel (or swiping down) restores the original.
+ * up above the keyboard). Changes apply live; OK or swiping down keeps them, Cancel (or back) restores the original.
  * [current]: the color to show; a new value (e.g. from the eyedropper) is taken over.
  * [eyedropper] / [onEyedropper]: picking from the image is active / switch it on or off.
  */
@@ -146,6 +146,7 @@ fun ColorPickerPanel(
         request.apply(color, false)
     }
     fun cancel() { request.apply(request.original, true); onDismiss() }
+    fun confirm() { request.apply(color, true); onDismiss() }
 
     Surface(
         shape = RoundedCornerShape(18.dp),
@@ -158,7 +159,7 @@ fun ColorPickerPanel(
             .draggable(
                 rememberDraggableState { d -> scope.launch { drag.snapTo((drag.value + d).coerceAtLeast(0f)) } },
                 Orientation.Vertical,
-                onDragStopped = { if (drag.value > closeDistance) { drag.snapTo(0f); cancel() } else drag.animateTo(0f) },
+                onDragStopped = { if (drag.value > closeDistance) { drag.snapTo(0f); confirm() } else drag.animateTo(0f) }, // swiping away keeps the color
             ),
     ) {
         Column(Modifier.padding(horizontal = 12.dp).padding(bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -225,7 +226,7 @@ fun ColorPickerPanel(
                 }
                 Spacer(Modifier.weight(1f))
                 TextButton(onClick = ::cancel) { Text("Cancel") }
-                TextButton(onClick = { request.apply(color, true); onDismiss() }) { Text("OK") }
+                TextButton(onClick = ::confirm) { Text("OK") }
             }
         }
     }

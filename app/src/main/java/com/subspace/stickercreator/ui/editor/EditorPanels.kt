@@ -349,7 +349,7 @@ internal fun InkPaintPanel(ui: EditorViewModel.Ui, ink: InkPaintState, vm: Edito
             SelectTool.AUTO -> " Tap a drawing to affect it whole."
             SelectTool.BRUSH -> when (tools.brush) {
                 BrushKind.ELEMENT -> " Lines: whole strokes touched by the brush."
-                BrushKind.REFINE -> if (tools.lines) " Refine (lines): only the line under the brush, its edge repaired (breaks closed, smooth contour) – Stronger fixes faint / broken lines, Weaker removes them."
+                BrushKind.REFINE -> if (tools.lines) " Refine (lines): brush along the line edge over specks – Stronger: specks become paper, the line is smoothed and its breaks closed (no dent); Weaker removes line and specks."
                 else " Refine: exactly under the brush, hard edge (softness not used) – for fine corrections; zoom in with two fingers."
                 else -> " Soft brush; two fingers pan and zoom."
             }
@@ -421,7 +421,7 @@ internal fun SelectPanel(ui: EditorViewModel.Ui, tools: ToolState, vm: EditorVie
                 BrushKind.PAINT -> "Paint the selection directly."
                 BrushKind.ELEMENT -> "Brush over lines, dots or strokes to add/remove them whole."
                 BrushKind.PAPER -> "Brush over white areas: enclosed paper is toggled whole, ink stays untouched."
-                BrushKind.REFINE -> if (tools.lines) "Lines: masks the line under the brush and repairs its edge (smooth contour, small breaks closed, crumbs dropped). Add = take the line in, Remove = cut it out."
+                BrushKind.REFINE -> if (tools.lines) "Lines: brush along the outline edge over specks and bumps – they are removed, the line edge is smoothed and small dents filled; the line itself and the inside stay. Works the same in Add and Remove."
                 else "Fine-tune edges: only paper under the brush changes, pixel by pixel; reaches narrow corners."
                 BrushKind.CLEANUP -> "Brush along the outline: color splats and paper gaps outside the black outline are removed there. Only removes; mode is ignored."
             }
@@ -454,7 +454,7 @@ internal const val CLEANUP_KEY = "cleanup"
 /** Refine brush option: optimize for lines. */
 @Composable
 private fun RefineLinesToggle(tools: ToolState) {
-    CompactToggle("Optimize for lines (mask + repair the edge)", tools.lines) { tools.lines = it }
+    CompactToggle("Optimize for lines (remove specks, smooth the line)", tools.lines) { tools.lines = it }
 }
 
 /**

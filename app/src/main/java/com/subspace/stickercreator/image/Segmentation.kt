@@ -35,6 +35,11 @@ object Segmentation {
     )
 
     /** Analysis of one flattened image for one set of [Params]. All returned masks are binary 8UC1. */
+    /** Result of the line refine brush: the cleaned line and the specks next to it (8UC1). */
+    class LineRepair(val line: Mat, val specks: Mat) : AutoCloseable {
+        override fun close() { line.release(); specks.release() }
+    }
+
     class Context(private val flat: Mat, private val p: Params) : AutoCloseable {
         val w = flat.cols()
         val h = flat.rows()
@@ -164,23 +169,87 @@ object Segmentation {
         }
 
         /**
-         * Refine brush optimized for lines: the ink under [stroke] with a repaired, clean edge.
-         * The contour is re-detected on a smoothed copy of the ink (no jaggies or 1 px noise),
-         * small breaks along the line are closed and leftover crumbs dropped.
+         * Refine brush optimized for lines: the line under [stroke] repaired.
+         *  - how thick the line is is measured under the brush; an opening a bit smaller than
+         *    that removes everything narrower than the line (specks, bumps, hairs sticking out)
+         *    while the line itself survives;
+         *  - the contour is smoothed (blur + threshold) and small breaks are closed;
+         *  - ink blobs lying completely inside the brush are specks (a line runs out of it).
+         * @return [LineRepair.line] = the cleaned line (whole image, so callers can use it as a
+         *   barrier), [LineRepair.specks] = ink under the brush that is not part of it.
          */
-        fun refineLines(stroke: Mat): Mat {
-            val short = min(w, h)
+        fun refineLines(stroke: Mat): LineRepair {
+            val dist = Mat()
+            Imgproc.distanceTransform(rawInk, dist, Imgproc.DIST_L2, 3)
+            val inside = Mat()
+            Core.bitwise_and(rawInk, stroke, inside)
+            val vals = FloatArray(n).also { dist.get(0, 0, it) }
+            val msk = bytesOf(inside)
+            inside.release(); dist.release()
+            val under = ArrayList<Float>()
+            for (i in 0 until n) if (msk[i].toInt() != 0) under += vals[i]
+            if (under.isEmpty()) {
+                return LineRepair(Mat.zeros(h, w, CvType.CV_8UC1), Mat.zeros(h, w, CvType.CV_8UC1))
+            }
+            under.sort()
+            // half the line width: deep pixels of a uniform line are ~ evenly spread 0..t
+            val half = max(1f, under[(under.size * 0.9f).toInt().coerceAtMost(under.size - 1)] / 0.9f)
+
+            val opened = openByDistance(rawInk, max(1f, half * 0.75f))
             val soft = Mat()
-            Imgproc.GaussianBlur(rawInk, soft, Size(0.0, 0.0), max(0.8, short * 0.0012))
-            val line = Mat()
-            // slightly below half: hairline breaks and thin spots fill in, the edge gets smooth
-            Imgproc.threshold(soft, line, 110.0, 255.0, Imgproc.THRESH_BINARY)
+            Imgproc.GaussianBlur(opened, soft, Size(0.0, 0.0), max(0.8, half * 0.3).toDouble())
+            opened.release()
+            val smooth = Mat()
+            Imgproc.threshold(soft, smooth, 120.0, 255.0, Imgproc.THRESH_BINARY)
             soft.release()
-            val repaired = closeByDistance(line, max(1.5f, short * 0.003f))
-            line.release()
-            Core.bitwise_and(repaired, stroke, repaired)
-            removeComponents(repaired, minArea = max(4, (short.toLong() * short * 1e-5).roundToInt()), keepLarge = true)
-            return repaired
+            val line = closeByDistance(smooth, max(1.5f, half * 0.5f))
+            smooth.release()
+
+            // parts of the cleaned line that never leave the brush are specks too
+            val ring = Mat()
+            Imgproc.dilate(stroke, ring, Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0)))
+            val outsideBrush = Mat()
+            Core.bitwise_not(ring, outsideBrush)
+            Core.bitwise_and(outsideBrush, line, outsideBrush)
+            ring.release()
+            val kept = reachedFrom(outsideBrush, line)
+            Core.bitwise_or(kept, outsideBrush, kept)
+            outsideBrush.release(); line.release()
+
+            // specks: ink under the brush away from the cleaned line (its soft rim is line)
+            val near = Mat()
+            Imgproc.dilate(kept, near, Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0)))
+            val specks = Mat()
+            Core.subtract(rawInk, near, specks)
+            Core.bitwise_and(specks, stroke, specks)
+            near.release()
+            return LineRepair(kept, specks)
+        }
+
+        /**
+         * Selection with the line under [stroke] repaired ([refineLines]): selected parts under the
+         * brush that are not the cleaned line and reach the transparent area without crossing it
+         * (specks, bumps on the outside of the outline) are removed; the cleaned line is added
+         * (small dents filled). The inside of the outline is never touched.
+         */
+        fun lineRepair(cur: Mat, stroke: Mat): Mat {
+            val rep = refineLines(stroke)
+            val barrier = Mat()
+            Imgproc.dilate(rep.line, barrier, Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0)))
+            val notCur = Mat()
+            Core.bitwise_not(cur, notCur)
+            val loose = Mat()
+            Core.bitwise_and(cur, stroke, loose)
+            Core.subtract(loose, barrier, loose)
+            val remove = reachedFrom(notCur, loose)
+            val out = Mat()
+            Core.subtract(cur, remove, out)
+            val add = Mat()
+            Core.bitwise_and(rep.line, stroke, add)
+            Core.bitwise_or(out, add, out)
+            listOf(barrier, notCur, loose, remove, add).forEach { it.release() }
+            rep.close()
+            return out
         }
 
         /**

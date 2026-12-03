@@ -204,7 +204,11 @@ fun EditorScreen(
     var colorReq by remember { mutableStateOf<ColorRequest?>(null) }
     var colorCur by remember { mutableIntStateOf(0) }
     var eyedrop by remember { mutableStateOf<ColorRequest?>(null) }
-    fun openColor(r: ColorRequest) { colorCur = r.original; colorReq = r; eyedrop = null }
+    fun openColor(r: ColorRequest) {
+        // another picker still open: its live color is kept (saved as one undo step)
+        if (colorReq != null && colorReq !== r) vm.commit()
+        colorCur = r.original; colorReq = r; eyedrop = null
+    }
     fun startEyedrop(r: ColorRequest) { eyedrop = r }
     fun cancelColor() { colorReq?.let { it.apply(it.original, true) }; colorReq = null; eyedrop = null }
 

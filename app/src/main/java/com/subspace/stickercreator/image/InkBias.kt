@@ -46,6 +46,7 @@ class InkBiasComposer : AutoCloseable {
         // Refine brush: exactly the pixels under the brush, hard edged (softness not used);
         // optimized for lines: only the repaired line under the brush
         val refine = op.shape.tool == SelectTool.BRUSH && op.shape.brush == BrushKind.REFINE
+        if (refine && op.shape.lines) return lineRefine(ctx, cur, op)
         val region = if (refine && !op.shape.lines) {
             val pts = op.shape.points.chunked(2).filter { it.size == 2 }.map { Point(it[0] * ctx.w.toDouble(), it[1] * ctx.h.toDouble()) }
             MaskComposer.strokeMask(ctx.w, ctx.h, pts, max(1.0, op.shape.radius * short.toDouble()))
@@ -69,6 +70,52 @@ class InkBiasComposer : AutoCloseable {
             }
         }
         f.release()
+        Core.min(out, Scalar(1.0), out)
+        Core.max(out, Scalar(-1.0), out)
+        return out
+    }
+
+    /**
+     * Refine brush for lines: Stronger makes the repaired line ink and the specks next to it
+     * paper (speck removed, line smoothed, no dent); Weaker removes both; Reset resets both.
+     */
+    private fun lineRefine(ctx: Segmentation.Context, cur: Mat?, op: InkOp): Mat {
+        val short = min(ctx.w, ctx.h)
+        val pts = op.shape.points.chunked(2).filter { it.size == 2 }.map { Point(it[0] * ctx.w.toDouble(), it[1] * ctx.h.toDouble()) }
+        val stroke = MaskComposer.strokeMask(ctx.w, ctx.h, pts, max(1.0, op.shape.radius * short.toDouble()))
+        val rep = ctx.refineLines(stroke)
+        val line = Mat()
+        Core.bitwise_and(rep.line, stroke, line)
+        stroke.release()
+        fun soft(m: Mat): Mat {
+            val f = Mat()
+            m.convertTo(f, CvType.CV_32F, 1.0 / 255.0)
+            Imgproc.GaussianBlur(f, f, Size(0.0, 0.0), 0.7)
+            return f
+        }
+        val fl = soft(line)
+        val fs = soft(rep.specks)
+        line.release(); rep.close()
+        val out = cur?.clone() ?: Mat.zeros(ctx.h, ctx.w, CvType.CV_32F)
+        val k = op.strength.toDouble()
+        when (op.mode) {
+            InkMode.STRONGER -> {
+                Core.scaleAdd(fl, k, out, out)
+                Core.scaleAdd(fs, -k, out, out)
+            }
+            InkMode.WEAKER -> {
+                Core.scaleAdd(fl, -k, out, out)
+                Core.scaleAdd(fs, -k, out, out)
+            }
+            InkMode.RESET -> {
+                val both = Mat()
+                Core.max(fl, fs, both)
+                both.convertTo(both, -1, -k, 1.0)
+                Core.multiply(out, both, out)
+                both.release()
+            }
+        }
+        fl.release(); fs.release()
         Core.min(out, Scalar(1.0), out)
         Core.max(out, Scalar(-1.0), out)
         return out
