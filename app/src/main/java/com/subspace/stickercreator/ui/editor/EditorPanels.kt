@@ -401,7 +401,7 @@ internal fun InkPaintPanel(ui: EditorViewModel.Ui, ink: InkPaintState, vm: Edito
             SelectTool.AUTO -> " Tap a drawing to affect it whole."
             SelectTool.BRUSH -> when (tools.brush) {
                 BrushKind.ELEMENT -> " Lines: whole strokes touched by the brush."
-                BrushKind.REFINE -> if (tools.lines) " Refine (lines): brush along the line edge over specks – Stronger: specks become paper, the line is smoothed and its breaks closed (no dent); Weaker removes line and specks."
+                BrushKind.REFINE -> if (tools.lines) " Refine (lines): paint along the line over bumps and specks – the line is found by its contrast and smoothed along its direction; bumps and specks become paper, the line ink. Stronger and Weaker do the same here (Reset undoes it)."
                 else " Refine: exactly under the brush, hard edge (softness not used) – for fine corrections; zoom in with two fingers."
                 else -> " Soft brush; two fingers pan and zoom."
             }
@@ -473,7 +473,7 @@ internal fun SelectPanel(ui: EditorViewModel.Ui, tools: ToolState, vm: EditorVie
                 BrushKind.PAINT -> "Paint the selection directly."
                 BrushKind.ELEMENT -> "Brush over lines, dots or strokes to add/remove them whole."
                 BrushKind.PAPER -> "Brush over white areas: enclosed paper is toggled whole, ink stays untouched."
-                BrushKind.REFINE -> if (tools.lines) "Lines: brush along the outline edge over specks and bumps – they are removed, the line edge is smoothed and small dents filled; the line itself and the inside stay. Works the same in Add and Remove."
+                BrushKind.REFINE -> if (tools.lines) "Lines: paint along the outline over bumps and specks – the line is found by its contrast and smoothed along its direction; bumps and specks are removed, small dents filled, the inside is not touched. Works the same in Add and Remove."
                 else "Fine-tune edges: only paper under the brush changes, pixel by pixel; reaches narrow corners."
                 BrushKind.CLEANUP -> "Brush along the outline: color splats and paper gaps outside the black outline are removed there. Only removes; mode is ignored."
             }

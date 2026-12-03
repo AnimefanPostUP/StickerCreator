@@ -74,46 +74,38 @@ class InkBiasComposer(maxStates: Int = 8) : AutoCloseable {
     }
 
     /**
-     * Refine brush for lines: Stronger makes the repaired line ink and the specks next to it
-     * paper (speck removed, line smoothed, no dent); Weaker removes both; Reset resets both.
+     * Refine brush for lines: always a repair, whatever the mode: the repaired line becomes ink,
+     * the bumps / specks next to it paper (line smoothed, no dent). Reset resets both.
      */
     private fun lineRefine(ctx: Segmentation.Context, cur: Mat?, op: InkOp): Mat {
         val short = min(ctx.w, ctx.h)
         val pts = op.shape.points.chunked(2).filter { it.size == 2 }.map { Point(it[0] * ctx.w.toDouble(), it[1] * ctx.h.toDouble()) }
         val stroke = MaskComposer.strokeMask(ctx.w, ctx.h, pts, max(1.0, op.shape.radius * short.toDouble()))
         val rep = ctx.refineLines(stroke)
-        val line = Mat()
-        Core.bitwise_and(rep.line, stroke, line)
+        // brush weight with a soft rim, so the change does not end in a hard step
+        val wgt = Mat()
+        stroke.convertTo(wgt, CvType.CV_32F, 1.0 / 255.0)
         stroke.release()
-        fun soft(m: Mat): Mat {
-            val f = Mat()
-            m.convertTo(f, CvType.CV_32F, 1.0 / 255.0)
-            Imgproc.GaussianBlur(f, f, Size(0.0, 0.0), 0.7)
-            return f
-        }
-        val fl = soft(line)
-        val fs = soft(rep.specks)
-        line.release(); rep.close()
+        Imgproc.GaussianBlur(wgt, wgt, Size(0.0, 0.0), 1.2)
         val out = cur?.clone() ?: Mat.zeros(ctx.h, ctx.w, CvType.CV_32F)
         val k = op.strength.toDouble()
-        when (op.mode) {
-            InkMode.STRONGER -> {
-                Core.scaleAdd(fl, k, out, out)
-                Core.scaleAdd(fs, -k, out, out)
+        val soft = rep.soft
+        when {
+            op.mode == InkMode.RESET -> {
+                wgt.convertTo(wgt, -1, -k, 1.0)
+                Core.multiply(out, wgt, out)
             }
-            InkMode.WEAKER -> {
-                Core.scaleAdd(fl, -k, out, out)
-                Core.scaleAdd(fs, -k, out, out)
-            }
-            InkMode.RESET -> {
-                val both = Mat()
-                Core.max(fl, fs, both)
-                both.convertTo(both, -1, -k, 1.0)
-                Core.multiply(out, both, out)
-                both.release()
+            soft != null -> {
+                // under the brush: towards ink on the line, towards paper beside it, following
+                // the anti-aliased coverage (2·cov − 1), so the edge is smooth, not pixel steps
+                val target = Mat()
+                soft.convertTo(target, CvType.CV_32F, 2.0 / 255.0, -1.0)
+                Core.multiply(target, wgt, target)
+                Core.scaleAdd(target, k, out, out)
+                target.release()
             }
         }
-        fl.release(); fs.release()
+        wgt.release(); rep.close()
         Core.min(out, Scalar(1.0), out)
         Core.max(out, Scalar(-1.0), out)
         return out
