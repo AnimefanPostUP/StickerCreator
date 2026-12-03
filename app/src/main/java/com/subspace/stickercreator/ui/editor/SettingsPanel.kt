@@ -116,7 +116,7 @@ internal fun SettingsPanel(
             }
             Text(
                 "Tap the icon / name left of a slider to switch that effect off and on (compare with and " +
-                    "without it); the category switch at the top of a tab does that for all of its effects.",
+                    "without it). Tapping the already open Tone, Color, Detail or Border tab switches all of its effects.",
                 fontSize = 11.sp, lineHeight = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }

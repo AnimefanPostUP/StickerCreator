@@ -1,6 +1,18 @@
 package com.subspace.stickercreator.ui.common
 
+import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.layout.offset
+import androidx.compose.material3.FilledTonalIconToggleButton
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -21,7 +33,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Colorize
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -76,17 +87,21 @@ class ColorRequest(
 private enum class ColorInput(val label: String) { HEX("Hex"), RGB("RGB"), HSL("HSL"), HSV("HSV") }
 
 /**
- * HSV color wheel + brightness, preset swatches and exact input (Hex, RGB, HSL, HSV).
- * Every change is applied live; Cancel restores the original color.
- * [onEyedropper]: pick from the image instead, given the color so far (the caller closes the
- * dialog and reopens it with the picked color).
+ * HSV color wheel + brightness, preset swatches and exact input (Hex, RGB, HSL, HSV), as a
+ * panel hovering over the bottom of the screen, so the image stays visible while choosing.
+ * Every change is applied live; Cancel (or swiping the panel down) restores the original color.
+ * [current]: the color to show; a new value (e.g. from the eyedropper) is taken over.
+ * [eyedropper] / [onEyedropper]: picking from the image is active / switch it on or off
+ * (the caller reports the picked color through [current]).
  */
 @Composable
-fun ColorPickerDialog(
+fun ColorPickerPanel(
     request: ColorRequest,
     current: Int,
     onDismiss: () -> Unit,
-    onEyedropper: ((Int) -> Unit)? = null,
+    modifier: Modifier = Modifier,
+    eyedropper: Boolean = false,
+    onEyedropper: ((Boolean) -> Unit)? = null,
 ) {
     val init = remember(request, current) { FloatArray(3).also { android.graphics.Color.colorToHSV(current, it) } }
     var h by remember(request, current) { mutableStateOf(init[0]) }
@@ -94,8 +109,11 @@ fun ColorPickerDialog(
     var v by remember(request, current) { mutableStateOf(init[2]) }
     var color by remember(request, current) { mutableIntStateOf(current) }
     /** Bumped when the color changes from outside the text fields, so they re-read it. */
-    var external by remember { mutableIntStateOf(0) }
+    var external by remember(request, current) { mutableIntStateOf(0) }
     var inputMode by rememberSaveable { mutableStateOf(ColorInput.HEX) }
+    val drag = remember { Animatable(0f) }
+    val scope = rememberCoroutineScope()
+    val closeDistance = with(LocalDensity.current) { 80.dp.toPx() }
 
     fun setHsv(nh: Float, ns: Float, nv: Float, fromText: Boolean = false) {
         h = nh; sat = ns; v = nv
@@ -111,71 +129,88 @@ fun ColorPickerDialog(
         color = c or 0xFF000000.toInt()
         request.apply(color, false)
     }
+    fun cancel() { request.apply(request.original, true); onDismiss() }
 
-    AlertDialog(
-        onDismissRequest = { request.apply(request.original, true); onDismiss() },
-        title = {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shadowElevation = 14.dp,
+        modifier = modifier.fillMaxWidth().padding(8.dp)
+            .offset { IntOffset(0, drag.value.roundToInt()) }
+            .draggable(
+                rememberDraggableState { d -> scope.launch { drag.snapTo((drag.value + d).coerceAtLeast(0f)) } },
+                Orientation.Vertical,
+                onDragStopped = { if (drag.value > closeDistance) { drag.snapTo(0f); cancel() } else drag.animateTo(0f) },
+            ),
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp).padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Box(Modifier.fillMaxWidth().padding(top = 6.dp), contentAlignment = Alignment.Center) {
+                Box(Modifier.width(36.dp).height(4.dp).background(MaterialTheme.colorScheme.outline, RoundedCornerShape(2.dp)))
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(request.title, Modifier.weight(1f), fontSize = 18.sp)
+                Text(request.title, Modifier.weight(1f), fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                 if (onEyedropper != null) {
-                    FilledTonalIconButton(onClick = { onEyedropper(color) }, modifier = Modifier.size(38.dp)) {
+                    FilledTonalIconToggleButton(checked = eyedropper, onCheckedChange = onEyedropper, modifier = Modifier.size(36.dp)) {
                         Icon(Icons.Filled.Colorize, "Pick from image", Modifier.size(20.dp))
                     }
                 }
             }
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    HueSatWheel(h, sat, v, Modifier.size(170.dp)) { nh, ns -> setHsv(nh, ns, if (v < 0.05f) 1f else v) }
-                    Spacer(Modifier.width(12.dp))
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("New", fontSize = 10.sp)
-                        Box(Modifier.size(44.dp).clip(RoundedCornerShape(8.dp)).background(Color(color)))
-                        Spacer(Modifier.height(2.dp))
+            if (eyedropper) {
+                Text("Tap the image to pick a color.", fontSize = 11.sp, color = MaterialTheme.colorScheme.primary)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                HueSatWheel(h, sat, v, Modifier.size(140.dp)) { nh, ns -> setHsv(nh, ns, if (v < 0.05f) 1f else v) }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Box(Modifier.size(40.dp).clip(RoundedCornerShape(8.dp)).background(Color(color)))
                         Box(
-                            Modifier.size(44.dp).clip(RoundedCornerShape(8.dp)).background(Color(request.original))
+                            Modifier.size(40.dp).clip(RoundedCornerShape(8.dp)).background(Color(request.original))
                                 .clickable { setArgb(request.original, false) },
                         )
-                        Text("Old", fontSize = 10.sp)
+                        Text("new / old", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                }
-                val hueColor = Color(android.graphics.Color.HSVToColor(floatArrayOf(h, sat, 1f)))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Brightness", Modifier.width(72.dp), fontSize = 11.sp)
-                    FillSlider(
-                        v, 0f..1f, { setHsv(h, sat, it) }, {},
-                        SliderTrack(dim = false) { s, _, _, _ ->
-                            drawRect(Brush.horizontalGradient(listOf(Color.Black, hueColor), 0f, s.width), size = s)
-                        },
-                        Modifier.weight(1f).height(34.dp),
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    request.swatches.forEach { c ->
-                        Box(
-                            Modifier.size(26.dp).background(Color(c), CircleShape)
-                                .border(if (c == color) 3.dp else 1.dp, if (c == color) MaterialTheme.colorScheme.primary else Color.Gray, CircleShape)
-                                .clickable { setArgb(c, false) },
-                        )
+                    request.swatches.chunked(4).forEach { row ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            row.forEach { c ->
+                                Box(
+                                    Modifier.size(26.dp).background(Color(c), CircleShape)
+                                        .border(if (c == color) 3.dp else 1.dp, if (c == color) MaterialTheme.colorScheme.primary else Color.Gray, CircleShape)
+                                        .clickable { setArgb(c, false) },
+                                )
+                            }
+                        }
                     }
-                }
-                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().height(32.dp)) {
-                    ColorInput.entries.forEachIndexed { i, m ->
-                        SegmentedButton(
-                            selected = inputMode == m, onClick = { inputMode = m },
-                            shape = SegmentedButtonDefaults.itemShape(i, ColorInput.entries.size), icon = {},
-                        ) { Text(m.label, fontSize = 11.sp) }
-                    }
-                }
-                ColorFields(inputMode, color, h, sat, v, external) { c, hsvIn ->
-                    if (hsvIn != null) setHsv(hsvIn[0], hsvIn[1], hsvIn[2], fromText = true) else setArgb(c, true)
                 }
             }
-        },
-        confirmButton = { TextButton(onClick = { request.apply(color, true); onDismiss() }) { Text("OK") } },
-        dismissButton = { TextButton(onClick = { request.apply(request.original, true); onDismiss() }) { Text("Cancel") } },
-    )
+            val hueColor = Color(android.graphics.Color.HSVToColor(floatArrayOf(h, sat, 1f)))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Brightness", Modifier.width(72.dp), fontSize = 11.sp)
+                FillSlider(
+                    v, 0f..1f, { setHsv(h, sat, it) }, {},
+                    SliderTrack(dim = false) { s, _, _, _ ->
+                        drawRect(Brush.horizontalGradient(listOf(Color.Black, hueColor), 0f, s.width), size = s)
+                    },
+                    Modifier.weight(1f).height(32.dp),
+                )
+            }
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().height(30.dp)) {
+                ColorInput.entries.forEachIndexed { i, m ->
+                    SegmentedButton(
+                        selected = inputMode == m, onClick = { inputMode = m },
+                        shape = SegmentedButtonDefaults.itemShape(i, ColorInput.entries.size), icon = {},
+                    ) { Text(m.label, fontSize = 11.sp) }
+                }
+            }
+            ColorFields(inputMode, color, h, sat, v, external) { c, hsvIn ->
+                if (hsvIn != null) setHsv(hsvIn[0], hsvIn[1], hsvIn[2], fromText = true) else setArgb(c, true)
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(onClick = ::cancel) { Text("Cancel") }
+                TextButton(onClick = { request.apply(color, true); onDismiss() }) { Text("OK") }
+            }
+        }
+    }
 }
 
 /** Exact entry; [onInput] gets the color (and the HSV values when entered as HSV). */

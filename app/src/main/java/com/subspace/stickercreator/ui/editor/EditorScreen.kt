@@ -91,6 +91,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -109,8 +111,7 @@ import com.subspace.stickercreator.data.InkOp
 import com.subspace.stickercreator.data.RenderMode
 import com.subspace.stickercreator.data.SelectTool
 import com.subspace.stickercreator.ui.common.AppIcons
-import com.subspace.stickercreator.ui.common.CategoryHeader
-import com.subspace.stickercreator.ui.common.ColorPickerDialog
+import com.subspace.stickercreator.ui.common.ColorPickerPanel
 import com.subspace.stickercreator.ui.common.ColorRequest
 import com.subspace.stickercreator.ui.common.ColorRow
 import com.subspace.stickercreator.ui.common.CompactSlider
@@ -127,14 +128,15 @@ import kotlin.math.roundToInt
 
 private val DEFAULTS = EditSettings()
 
-private enum class EditorTab(val label: String, val icon: ImageVector) {
+/** [group]: the effect category ([Fx]) that tapping the open tab again switches off / on. */
+private enum class EditorTab(val label: String, val icon: ImageVector, val group: String? = null) {
     CUTOUT("Cutout", Icons.Filled.ContentCut),
     SELECT("Select", Icons.Filled.HighlightAlt),
-    TONE("Tone", Icons.Filled.Exposure),
-    COLOR("Color", Icons.Filled.Palette),
-    DETAIL("Detail", Icons.Filled.Deblur),
+    TONE("Tone", Icons.Filled.Exposure, Fx.TONE),
+    COLOR("Color", Icons.Filled.Palette, Fx.COLOR),
+    DETAIL("Detail", Icons.Filled.Deblur, Fx.DETAIL),
     INK("Ink", Icons.Filled.Draw),
-    BORDER("Border", AppIcons.BorderBlob),
+    BORDER("Border", AppIcons.BorderBlob, Fx.BORDER),
     PRESETS("Presets", Icons.Filled.Bookmarks),
     SETTINGS("Settings", Icons.Filled.Settings),
 }
@@ -185,13 +187,14 @@ fun EditorScreen(
     val s = ui.doc.settings
     val fx = FxToggles(s, vm)
 
-    // color picker: the open dialog (with its current color), or waiting for a tap on the image
+    // color picker: the open panel (with the color it shows), and the eyedropper waiting for a
+    // tap on the image (for the open panel, or for a color row's eyedropper button)
     var colorReq by remember { mutableStateOf<ColorRequest?>(null) }
     var colorCur by remember { mutableIntStateOf(0) }
     var eyedrop by remember { mutableStateOf<ColorRequest?>(null) }
-    var eyedropReopen by remember { mutableStateOf(false) }
-    fun openColor(r: ColorRequest) { colorCur = r.original; colorReq = r }
-    fun startEyedrop(r: ColorRequest, reopen: Boolean) { eyedrop = r; eyedropReopen = reopen; colorReq = null }
+    fun openColor(r: ColorRequest) { colorCur = r.original; colorReq = r; eyedrop = null }
+    fun startEyedrop(r: ColorRequest) { eyedrop = r }
+    fun cancelColor() { colorReq?.let { it.apply(it.original, true) }; colorReq = null; eyedrop = null }
 
     LaunchedEffect(ui.message) {
         ui.message?.let { snackbar.showSnackbar(it); vm.clearMessage() }
@@ -214,9 +217,10 @@ fun EditorScreen(
     LaunchedEffect(tab, presets, ui.doc.ops, ui.doc.inkOps, ui.original) {
         if (tab == EditorTab.PRESETS) vm.requestThumbnails(presets)
     }
-    BackHandler(enabled = cleanup || eyedrop != null || viewSheet != null) {
+    BackHandler(enabled = cleanup || eyedrop != null || viewSheet != null || colorReq != null) {
         when {
             eyedrop != null -> eyedrop = null
+            colorReq != null -> cancelColor()
             viewSheet != null -> viewSheet = null
             else -> vm.cancelCleanup()
         }
@@ -306,10 +310,10 @@ fun EditorScreen(
                         { n ->
                             vm.sampleColor(n.x, n.y)?.let { c ->
                                 eyedrop = null
-                                if (eyedropReopen) {
+                                if (colorReq === r) {
+                                    // into the open panel (still adjustable there)
                                     r.apply(c, false)
                                     colorCur = c
-                                    colorReq = r
                                 } else {
                                     r.apply(c, true)
                                 }
@@ -344,7 +348,7 @@ fun EditorScreen(
                 if (ui.processing || ui.preview == null) {
                     CircularProgressIndicator(Modifier.align(Alignment.TopStart).padding(10.dp).size(20.dp), strokeWidth = 2.dp)
                 }
-                if (eyedrop != null) {
+                if (eyedrop != null && colorReq == null) {
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = MaterialTheme.colorScheme.inverseSurface,
@@ -354,11 +358,7 @@ fun EditorScreen(
                         Row(Modifier.padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Filled.Colorize, null, Modifier.size(18.dp))
                             Text("  Tap the image to pick a color", fontSize = 13.sp)
-                            TextButton(onClick = {
-                                val r = eyedrop
-                                eyedrop = null
-                                if (eyedropReopen && r != null) colorReq = r
-                            }) { Text("Cancel") }
+                            TextButton(onClick = { eyedrop = null }) { Text("Cancel") }
                         }
                     }
                 }
@@ -393,10 +393,20 @@ fun EditorScreen(
             PrimaryTabRow(selectedTabIndex = tab.ordinal) {
                 EditorTab.entries.forEach { t ->
                     val selected = tab == t
-                    Tab(selected = selected, onClick = { tab = t }, modifier = Modifier.height(46.dp)) {
+                    // tapping the open tab again switches its whole category of effects off / on
+                    val group = t.group
+                    val groupOn = group == null || fx.on(group)
+                    Tab(
+                        selected = selected,
+                        onClick = { if (selected && group != null) fx.toggle(group)(!groupOn) else tab = t },
+                        modifier = Modifier.height(46.dp).alpha(if (groupOn) 1f else 0.4f),
+                    ) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(t.icon, t.label, Modifier.size(22.dp))
-                            if (selected) Text(t.label, fontSize = 9.sp, lineHeight = 10.sp, maxLines = 1)
+                            Icon(t.icon, t.label + if (groupOn) "" else " (off)", Modifier.size(22.dp))
+                            if (selected) Text(
+                                if (groupOn) t.label else "${t.label} off", fontSize = 9.sp, lineHeight = 10.sp, maxLines = 1,
+                                textDecoration = if (groupOn) null else TextDecoration.LineThrough,
+                            )
                         }
                     }
                 }
@@ -412,7 +422,6 @@ fun EditorScreen(
                 when (tab) {
                     EditorTab.SELECT -> SelectPanel(ui, tools, vm, brushPreview)
                     EditorTab.TONE -> {
-                        CategoryHeader("Tone", Icons.Filled.Exposure, fx.on(Fx.TONE), fx.toggle(Fx.TONE))
                         CompactSlider("Exposure", s.exposure, -2f..2f, DEFAULTS.exposure, { v -> set { copy(exposure = v) } }, commit, icon = Icons.Filled.Exposure, track = Tracks.Exposure, enabled = fx.on(Fx.EXPOSURE, Fx.TONE), onToggle = fx.toggle(Fx.EXPOSURE, Fx.TONE))
                         CompactSlider("Contrast", s.contrast, -1f..1f, DEFAULTS.contrast, { v -> set { copy(contrast = v) } }, commit, icon = Icons.Filled.Contrast, track = Tracks.Contrast, enabled = fx.on(Fx.CONTRAST, Fx.TONE), onToggle = fx.toggle(Fx.CONTRAST, Fx.TONE))
                         SectionDivider()
@@ -422,7 +431,6 @@ fun EditorScreen(
                         CompactSlider("Paper white", s.paperFlatten, 0f..1f, DEFAULTS.paperFlatten, { v -> set { copy(paperFlatten = v) } }, commit, icon = Icons.Filled.Description, track = Tracks.PaperWhite, enabled = fx.on(Fx.PAPER, Fx.TONE), onToggle = fx.toggle(Fx.PAPER, Fx.TONE))
                     }
                     EditorTab.DETAIL -> {
-                        CategoryHeader("Detail", Icons.Filled.Deblur, fx.on(Fx.DETAIL), fx.toggle(Fx.DETAIL))
                         val sharpenOn = fx.on(Fx.SHARPEN, Fx.DETAIL)
                         CompactSlider("Sharpen", s.sharpenAmount, 0f..2f, DEFAULTS.sharpenAmount, { v -> set { copy(sharpenAmount = v) } }, commit, icon = Icons.Filled.Details, track = Tracks.Sharpen, enabled = sharpenOn, onToggle = fx.toggle(Fx.SHARPEN, Fx.DETAIL))
                         CompactSlider("Radius", s.sharpenRadius, 0.5f..3f, DEFAULTS.sharpenRadius, { v -> set { copy(sharpenRadius = v) } }, commit, "%.1f", icon = Icons.Filled.LineWeight, track = Tracks.Width, enabled = sharpenOn)
@@ -436,11 +444,10 @@ fun EditorScreen(
                         Hint(
                             "Sharpen: radius = edge width, masking = sharpen only edges (paper stays clean). Clarity = " +
                                 "large-scale contrast, texture = fine detail (negative softens). Denoise smooths grain, color " +
-                                "noise removes colored speckles. Tap a name to switch that effect off / on.",
+                                "noise removes colored speckles. Tap a name to switch that effect off / on, tap the open tab to switch all of them.",
                         )
                     }
                     EditorTab.COLOR -> {
-                        CategoryHeader("Color", Icons.Filled.Palette, fx.on(Fx.COLOR), fx.toggle(Fx.COLOR))
                         CompactSlider("Temperature", s.temperature, -1f..1f, DEFAULTS.temperature, { v -> set { copy(temperature = v) } }, commit, icon = Icons.Filled.Thermostat, track = Tracks.Temperature, enabled = fx.on(Fx.TEMPERATURE, Fx.COLOR), onToggle = fx.toggle(Fx.TEMPERATURE, Fx.COLOR))
                         CompactSlider("Tint", s.tint, -1f..1f, DEFAULTS.tint, { v -> set { copy(tint = v) } }, commit, icon = Icons.Filled.Colorize, track = Tracks.Tint, enabled = fx.on(Fx.TINT, Fx.COLOR), onToggle = fx.toggle(Fx.TINT, Fx.COLOR))
                         SectionDivider()
@@ -461,7 +468,7 @@ fun EditorScreen(
                     }
                     EditorTab.INK -> InkTab(ui, inkPaint, vm, set, commit, fx, brushPreview,
                         onColor = { openColor(inkColorRequest()) },
-                        onEyedrop = { startEyedrop(inkColorRequest(), reopen = false) },
+                        onEyedrop = { startEyedrop(inkColorRequest()) },
                     )
                     EditorTab.CUTOUT -> {
                         Hint(
@@ -479,7 +486,6 @@ fun EditorScreen(
                         }
                     }
                     EditorTab.BORDER -> {
-                        CategoryHeader("Border", AppIcons.BorderBlob, fx.on(Fx.BORDER), fx.toggle(Fx.BORDER))
                         CompactSlider("Border width", s.borderWidth, 0f..1f, DEFAULTS.borderWidth, { v -> set { copy(borderWidth = v) } }, commit, icon = AppIcons.BorderBlob, track = Tracks.Width, enabled = fx.on(Fx.BORDER_WIDTH, Fx.BORDER), onToggle = fx.toggle(Fx.BORDER_WIDTH, Fx.BORDER))
                         CompactSlider("Fill slits", s.borderBridge, 0f..1f, DEFAULTS.borderBridge, { v -> set { copy(borderBridge = v) } }, commit, icon = Icons.Filled.FormatColorFill, track = Tracks.Gaps, enabled = fx.on(Fx.BORDER_BRIDGE, Fx.BORDER), onToggle = fx.toggle(Fx.BORDER_BRIDGE, Fx.BORDER))
                         SectionDivider()
@@ -491,13 +497,13 @@ fun EditorScreen(
                             "Outer color", s.borderColorArgb, BORDER_COLORS,
                             onPick = { c -> vm.edit { it.copy(settings = it.settings.copy(borderColorArgb = c)) } },
                             onCustom = { openColor(borderColorRequest()) },
-                            onEyedropper = { startEyedrop(borderColorRequest(), reopen = false) },
+                            onEyedropper = { startEyedrop(borderColorRequest()) },
                         )
                         ColorRow(
                             "Fill color", s.borderFillColorArgb ?: s.borderColorArgb, BORDER_COLORS,
                             onPick = { c -> vm.edit { it.copy(settings = it.settings.copy(borderFillColorArgb = c)) } },
                             onCustom = { openColor(fillColorRequest()) },
-                            onEyedropper = { startEyedrop(fillColorRequest(), reopen = false) },
+                            onEyedropper = { startEyedrop(fillColorRequest()) },
                         )
                         Hint(
                             "Outer color: the border along the outside edge. Fill color: what the border fills " +
@@ -529,15 +535,17 @@ fun EditorScreen(
             onColor = ::openColor,
             modifier = Modifier.align(Alignment.BottomCenter),
         )
+        // color picker hovering over the bottom; the preview above stays visible and live
+        colorReq?.let { r ->
+            ColorPickerPanel(
+                r, colorCur,
+                onDismiss = { colorReq = null; eyedrop = null },
+                modifier = Modifier.align(Alignment.BottomCenter),
+                eyedropper = eyedrop === r,
+                onEyedropper = { on -> eyedrop = if (on) r else null },
+            )
         }
-    }
-
-    colorReq?.let { r ->
-        ColorPickerDialog(
-            r, colorCur,
-            onDismiss = { colorReq = null },
-            onEyedropper = { c -> colorCur = c; startEyedrop(r, reopen = true) },
-        )
+        }
     }
 
     if (ui.exporting) {
