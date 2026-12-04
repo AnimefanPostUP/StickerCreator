@@ -129,6 +129,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import com.subspace.stickercreator.data.ProjectMeta
+import androidx.compose.material.icons.automirrored.filled.Sort
+import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.EditCalendar
+import androidx.compose.material.icons.filled.SortByAlpha
 import com.subspace.stickercreator.ui.common.tileBackground
 import com.subspace.stickercreator.data.IconFrame
 import androidx.compose.foundation.layout.PaddingValues
@@ -178,6 +182,8 @@ private class ProjectItem(
     val meta: ProjectMeta,
     /** Bytes on disk (shots, edits, backups). */
     val size: Long,
+    /** When its content last changed (ms), for sorting. */
+    val changed: Long,
 )
 
 /** New folder ([rename] null) or rename; a new folder can take [moveProjects] right away. */
@@ -188,6 +194,15 @@ internal class FolderLook(val color: Color?, val icon: Bitmap?)
 
 /** A picture being placed into [folder]'s icon; [newSource]: not stored yet. */
 private class IconEdit(val folder: String, val source: Bitmap, val initial: IconFrame?, val newSource: Boolean)
+
+/** Order of the projects in the list. */
+private enum class ProjectSort(val label: String, val icon: ImageVector, val comparator: Comparator<ProjectItem>) {
+    CREATED_NEW("Newest first", Icons.Filled.CalendarMonth, compareByDescending { it.manifest.createdAt }),
+    CREATED_OLD("Oldest first", Icons.Filled.CalendarMonth, compareBy { it.manifest.createdAt }),
+    CHANGED("Last changed", Icons.Filled.EditCalendar, compareByDescending { it.changed }),
+    TITLE("Title A–Z", Icons.Filled.SortByAlpha, compareBy<ProjectItem> { it.meta.title.isEmpty() }
+        .thenBy { it.meta.title.lowercase() }.thenByDescending { it.manifest.createdAt }),
+}
 
 /** Text to type before several projects are deleted at once. */
 private const val MASS_DELETE_PHRASE = "YES Delete"
@@ -233,6 +248,8 @@ fun HomeScreen(
     var folder by rememberSaveable { mutableStateOf<String?>(null) }
     // view: folders (top level + folder contents) or all projects in one list
     var viewAll by remember { mutableStateOf(prefs.getBoolean("viewAll", false)) }
+    var sort by remember { mutableStateOf(ProjectSort.entries.find { it.name == prefs.getString("sort", null) } ?: ProjectSort.CREATED_NEW) }
+    var sortMenu by remember { mutableStateOf(false) }
     fun setViewAll(v: Boolean) { viewAll = v; folder = null; prefs.edit().putBoolean("viewAll", v).apply() }
     var styling by remember { mutableStateOf<String?>(null) } // folder whose icon & color are edited
     var iconFor by remember { mutableStateOf<String?>(null) } // folder waiting for a picked picture
@@ -284,6 +301,7 @@ fun HomeScreen(
                 ProjectItem(
                     dir, m, if (f.exists()) runCatching { BitmapIO.decode(f, 360) }.getOrNull() else null,
                     ProjectStore.meta(dir), ProjectStore.size(dir),
+                    ProjectStore.lastChange(dir).takeIf { it > 0 } ?: m.createdAt,
                 )
             }
             val infos = ProjectStore.folderInfos(ctx)
@@ -376,7 +394,7 @@ fun HomeScreen(
     )
     // what the list shows: everything (all view) or one level (folder view)
     val tileBg = Modifier.tileBackground(appSettings)
-    val shown = if (viewAll) projects else projects.filter { it.meta.folder == folder }
+    val shown = (if (viewAll) projects else projects.filter { it.meta.folder == folder }).sortedWith(sort.comparator)
     val shownFolders = if (viewAll || folder != null) emptyList() else folders
     Scaffold(
         topBar = {
@@ -491,6 +509,29 @@ fun HomeScreen(
                         if (open == null && !viewAll) {
                             IconButton(onClick = { folderInput = FolderInput() }) { Icon(Icons.Filled.CreateNewFolder, "New folder") }
                         }
+                        // sort order
+                        Box {
+                            IconButton(onClick = { sortMenu = true }) { Icon(Icons.AutoMirrored.Filled.Sort, "Sort: ${sort.label}") }
+                            DropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false }) {
+                                Text(
+                                    "Sort projects", style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                                )
+                                ProjectSort.entries.forEach { o ->
+                                    DropdownMenuItem(
+                                        text = { Text(o.label, fontWeight = if (o == sort) FontWeight.Bold else null) },
+                                        leadingIcon = { Icon(o.icon, null) },
+                                        trailingIcon = { if (o == sort) Icon(Icons.Filled.Check, null, tint = MaterialTheme.colorScheme.primary) },
+                                        onClick = {
+                                            sort = o
+                                            sortMenu = false
+                                            prefs.edit().putString("sort", o.name).apply()
+                                        },
+                                    )
+                                }
+                            }
+                        }
                         IconButton(onClick = {
                             columns = COLUMN_MODES[(COLUMN_MODES.indexOf(columns) + 1) % COLUMN_MODES.size]
                             prefs.edit().putInt("columns", columns).apply()
@@ -564,6 +605,7 @@ fun HomeScreen(
                             ProjectEntry(
                                 p, columns,
                                 folderLabel = p.meta.folder.takeIf { viewAll },
+                                byChange = sort == ProjectSort.CHANGED,
                                 tileBg = tileBg,
                                 selected = name in selection, selecting = selecting,
                                 dragged = drag.active && name in drag.ids,
@@ -969,6 +1011,8 @@ private fun ProjectEntry(
     columns: Int,
     /** The project's folder, shown in the "all" view. */
     folderLabel: String?,
+    /** Sorted by last change: that date is shown instead of the creation date. */
+    byChange: Boolean,
     /** Draws the background behind the picture (setting). */
     tileBg: Modifier,
     selected: Boolean,
@@ -981,8 +1025,10 @@ private fun ProjectEntry(
     onMenu: () -> Unit,
 ) {
     val ctx = LocalContext.current
-    val date = remember(p.manifest.createdAt) {
-        DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(p.manifest.createdAt))
+    val shownTime = if (byChange) p.changed else p.manifest.createdAt
+    val date = remember(shownTime, byChange) {
+        val d = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(shownTime))
+        if (byChange) "changed $d" else d
     }
     val primary = MaterialTheme.colorScheme.primary
     val fade = Modifier.alpha(if (dragged) 0.35f else 1f)

@@ -77,6 +77,16 @@ object ProjectStore {
     /** Bytes used by everything in the project's folder. */
     fun size(dir: File): Long = dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
 
+    /**
+     * When the project's content last changed (edits, shots): the newest file, leaving out what
+     * changes without editing (its list picture, title / folder, tool settings). 0 = unknown.
+     */
+    fun lastChange(dir: File): Long = dir.walkTopDown()
+        .filter { it.isFile && it.name !in NOT_CONTENT && !it.name.endsWith(".tmp") }
+        .maxOfOrNull { it.lastModified() } ?: 0L
+
+    private val NOT_CONTENT = setOf("icon.png", META, "tools.json")
+
     // ---------------- folders ----------------
 
     /** All folders with their look ([FolderInfo.color], [FolderInfo.icon]). */
