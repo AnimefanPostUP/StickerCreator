@@ -230,7 +230,10 @@ object ProjectStore {
      */
     fun importArchive(ctx: Context, uri: Uri, folder: String?): String {
         val root = WorkFiles.projectsDir(ctx)
-        val id = "p_${System.currentTimeMillis()}"
+        // (several files imported in a row: never the same id twice)
+        var stamp = System.currentTimeMillis()
+        while (File(root, "p_$stamp").exists() || File(root, ".import_p_$stamp").exists()) stamp++
+        val id = "p_$stamp"
         val tmp = File(root, ".import_$id").apply { deleteRecursively(); mkdirs() }
         try {
             val input = requireNotNull(ctx.contentResolver.openInputStream(uri)) { "Cannot open the file" }

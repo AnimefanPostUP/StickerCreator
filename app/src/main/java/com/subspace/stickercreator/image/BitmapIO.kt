@@ -93,6 +93,14 @@ object BitmapIO {
         ExportFormat.JPEG -> Bitmap.CompressFormat.JPEG to quality.coerceIn(0, 100)
     }
 
+    /** Writes [bmp] as [format] to [uri] (e.g. a file created in a folder the user picked). */
+    fun writeTo(ctx: Context, bmp: Bitmap, uri: Uri, format: ExportFormat, quality: Int) {
+        val (cf, q) = compressFormat(format, quality)
+        requireNotNull(ctx.contentResolver.openOutputStream(uri)) { "Cannot write the file" }.use { out ->
+            check(bmp.compress(cf, q, out)) { "Encoding as ${format.label} failed" }
+        }
+    }
+
     /**
      * Saves [bmp] to the app's cache (not the gallery) for sharing and returns a content Uri
      * other apps can read. Earlier share files are removed.

@@ -129,6 +129,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import com.subspace.stickercreator.data.ProjectMeta
+import com.subspace.stickercreator.image.StickerExport
+import kotlinx.coroutines.Job
+import androidx.compose.material.icons.filled.ImportExport
+import androidx.compose.material.icons.filled.FileOpen
+import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.EditCalendar
@@ -261,6 +267,15 @@ fun HomeScreen(
     var folderInput by remember { mutableStateOf<FolderInput?>(null) }
     var confirmDeleteFolder by remember { mutableStateOf<String?>(null) }
     var archiveFor by remember { mutableStateOf<ProjectItem?>(null) }
+    // import / export menu, batch export (what, where to, progress)
+    var ioMenu by remember { mutableStateOf(false) }
+    var selExportMenu by remember { mutableStateOf(false) }
+    var batchKind by remember { mutableStateOf<BatchKind?>(null) }
+    var batchInitial by remember { mutableStateOf("all") }
+    var exportTree by remember { mutableStateOf(savedExportTree(ctx)) }
+    val treeLabel = remember(exportTree) { exportTree?.let { StickerExport.treeName(ctx, it) ?: "Chosen folder" } }
+    var batch by remember { mutableStateOf<BatchProgress?>(null) }
+    var batchJob by remember { mutableStateOf<Job?>(null) }
     // multiselect (selection mode + the selected dir names) and drag & drop onto folders
     var selecting by remember { mutableStateOf(false) }
     var selection by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -360,13 +375,51 @@ fun HomeScreen(
             Toast.makeText(ctx, r.fold({ "Project file saved" }, { "Saving failed: ${it.message}" }), Toast.LENGTH_LONG).show()
         }
     }
-    val archivePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) scope.launch {
+    // one or several project files at once, each a new project (in the open folder)
+    val archivePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) scope.launch {
             importing = true
-            val r = withContext(Dispatchers.IO) { runCatching { ProjectStore.importArchive(ctx, uri, folder) } }
+            val results = withContext(Dispatchers.IO) { uris.map { runCatching { ProjectStore.importArchive(ctx, it, folder) } } }
             importing = false
-            r.onSuccess { reload++; Toast.makeText(ctx, "Project imported", Toast.LENGTH_SHORT).show() }
-                .onFailure { Toast.makeText(ctx, "Import failed: ${it.message}", Toast.LENGTH_LONG).show() }
+            reload++
+            val ok = results.count { it.isSuccess }
+            val failed = results.mapNotNull { it.exceptionOrNull() }
+            val msg = when {
+                failed.isEmpty() -> if (ok == 1) "Project imported" else "$ok projects imported"
+                ok == 0 && failed.size == 1 -> "Import failed: ${failed.first().message}"
+                else -> "$ok imported, ${failed.size} failed: ${failed.first().message}"
+            }
+            Toast.makeText(ctx, msg, if (failed.isEmpty()) Toast.LENGTH_SHORT else Toast.LENGTH_LONG).show()
+        }
+    }
+    // the folder batch exports are saved to (kept for next time)
+    val treePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            rememberExportTree(ctx, uri)
+            exportTree = uri
+        }
+    }
+    fun openBatch(kind: BatchKind) {
+        batchInitial = when {
+            selection.isNotEmpty() -> "sel"
+            folder != null && !viewAll -> "f:$folder"
+            else -> "all"
+        }
+        batchKind = kind
+    }
+    fun startBatch(kind: BatchKind, chosen: BatchScope) {
+        val tree = exportTree ?: return
+        batchKind = null
+        val s = appSettings
+        val auto = s.autoPreset?.let { presetRepo.find(it)?.settings }
+        batch = BatchProgress(kind, chosen.entries.size, location = treeLabel ?: "the chosen folder")
+        batchJob = scope.launch {
+            val failed = runCatching {
+                withContext(Dispatchers.Default) {
+                    runBatch(ctx, kind, chosen.entries, tree, s, auto) { d, c, f -> batch = batch?.copy(done = d, current = c, failures = f) }
+                }
+            }.isFailure
+            batch = batch?.copy(finished = true, cancelled = failed || batch?.cancelled == true)
         }
     }
 
@@ -409,6 +462,15 @@ fun HomeScreen(
                             val all = shown.map { it.dir.name }.toSet()
                             selection = if (selection == all) emptySet() else all
                         }) { Icon(Icons.Filled.SelectAll, "Select all") }
+                        Box {
+                            IconButton(onClick = { selExportMenu = true }, enabled = chosen.isNotEmpty()) {
+                                Icon(Icons.Filled.IosShare, "Export")
+                            }
+                            DropdownMenu(expanded = selExportMenu, onDismissRequest = { selExportMenu = false }) {
+                                MenuItem(Icons.Filled.PhotoLibrary, "Export stickers…") { selExportMenu = false; openBatch(BatchKind.STICKERS) }
+                                MenuItem(Icons.Filled.Archive, "Export project files…") { selExportMenu = false; openBatch(BatchKind.PROJECTS) }
+                            }
+                        }
                         IconButton(onClick = { moving = chosen }, enabled = chosen.isNotEmpty()) {
                             Icon(Icons.AutoMirrored.Filled.DriveFileMove, "Move to folder")
                         }
@@ -443,10 +505,19 @@ fun HomeScreen(
                         ScanNewButton { setNewOpen(true) }
                     }
                     IconButton(onClick = { helpOpen = true }) { Icon(Icons.AutoMirrored.Filled.HelpOutline, "Help") }
-                    // open a saved project file (.zip) as a new project
-                    IconButton(onClick = {
-                        archivePicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
-                    }) { Icon(Icons.Filled.Archive, "Import project file") }
+                    // project files in / out, stickers out in bulk
+                    Box {
+                        IconButton(onClick = { ioMenu = true }) { Icon(Icons.Filled.ImportExport, "Import / export") }
+                        DropdownMenu(expanded = ioMenu, onDismissRequest = { ioMenu = false }) {
+                            MenuItem(Icons.Filled.FileOpen, "Import project files…") {
+                                ioMenu = false
+                                archivePicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
+                            }
+                            MenuItem(Icons.Filled.Archive, "Export project files…") { ioMenu = false; openBatch(BatchKind.PROJECTS) }
+                            HorizontalDivider()
+                            MenuItem(Icons.Filled.PhotoLibrary, "Export stickers…") { ioMenu = false; openBatch(BatchKind.STICKERS) }
+                        }
+                    }
                     IconButton(onClick = { settingsOpen = !settingsOpen }) { Icon(Icons.Filled.Settings, "Settings") }
                 },
             )
@@ -477,13 +548,23 @@ fun HomeScreen(
                     ) {
                         val open = folder
                         if (open != null) {
-                            IconButton(onClick = { folder = null }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "All folders") }
-                            FolderGlyph(folderLooks[open], 24.dp, MaterialTheme.colorScheme.primary)
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                open, style = MaterialTheme.typography.titleMedium, maxLines = 1,
-                                overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
-                            )
+                            // arrow + name: one big back button (up to the folders)
+                            Row(
+                                Modifier.weight(1f).padding(start = 4.dp, end = 8.dp).height(44.dp)
+                                    .clip(RoundedCornerShape(22.dp))
+                                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(22.dp))
+                                    .clickable(onClickLabel = "Back to all folders") { folder = null }
+                                    .padding(end = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, null, Modifier.padding(horizontal = 10.dp))
+                                FolderGlyph(folderLooks[open], 24.dp, MaterialTheme.colorScheme.primary)
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    open, style = MaterialTheme.typography.titleMedium, maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
+                                )
+                            }
                         } else {
                             // folder view / all projects
                             SingleChoiceSegmentedButtonRow(Modifier.weight(1f).padding(end = 4.dp)) {
@@ -650,6 +731,31 @@ fun HomeScreen(
                 header = { Text("Settings", fontSize = 16.sp, fontWeight = FontWeight.Medium) },
             ) { GeneralSettings(appSettings, appPrefs, presets) }
             if (importing) CircularProgressIndicator(Modifier.align(Alignment.Center))
+            batchKind?.let { kind ->
+                val scopes = remember(projects, folders, selection, sort) {
+                    fun entries(list: List<ProjectItem>) =
+                        list.sortedWith(sort.comparator).map { BatchEntry(it.dir, it.meta.title, it.manifest.createdAt) }
+                    buildList {
+                        if (selection.isNotEmpty()) add(BatchScope("sel", "Selected", entries(projects.filter { it.dir.name in selection })))
+                        add(BatchScope("all", "All projects", entries(projects)))
+                        add(BatchScope("top", "Not in a folder", entries(projects.filter { it.meta.folder == null })))
+                        folders.forEach { f -> add(BatchScope("f:$f", f, entries(projects.filter { it.meta.folder == f }))) }
+                    }.filter { it.key == "all" || it.entries.isNotEmpty() } // (nothing to export: not offered)
+                }
+                BatchExportDialog(
+                    kind, scopes, batchInitial, appSettings, appPrefs, treeLabel,
+                    onPickTree = { treePicker.launch(exportTree) },
+                    onCancel = { batchKind = null },
+                    onStart = { startBatch(kind, it) },
+                )
+            }
+            batch?.let { b ->
+                BatchProgressDialog(
+                    b,
+                    onCancel = { batch = b.copy(cancelled = true); batchJob?.cancel() },
+                    onClose = { batch = null; batchJob = null },
+                )
+            }
             // while dragging: every place to drop on, also folders scrolled out of view
             if (drag.active) {
                 val from = projects.filter { it.dir.name in drag.ids }.map { it.meta.folder }.toSet()

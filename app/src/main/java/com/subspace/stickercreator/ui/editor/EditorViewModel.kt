@@ -43,6 +43,11 @@ import com.subspace.stickercreator.data.WorkFiles
 import com.subspace.stickercreator.image.BitmapIO
 import com.subspace.stickercreator.image.GpuRenderer
 import com.subspace.stickercreator.image.StickerPipeline
+import com.subspace.stickercreator.image.StickerExport.fitSquare
+import com.subspace.stickercreator.image.StickerExport.rotateBitmap
+import com.subspace.stickercreator.image.StickerExport.scaleTo
+import com.subspace.stickercreator.image.StickerExport.trimTransparent
+import com.subspace.stickercreator.image.StickerExport.withBackground
 import com.subspace.stickercreator.scan.Project
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -724,86 +729,6 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val r = Runtime.getRuntime()
         val used = (r.totalMemory() - r.freeMemory()) / 1_048_576
         return "heap ${used}/${r.maxMemory() / 1_048_576} MB"
-    }
-
-    /** Fits [bmp] (aspect kept) centered into a transparent [side] × [side] square. */
-    private fun fitSquare(bmp: Bitmap, side: Int): Bitmap {
-        val f = side.toDouble() / max(bmp.width, bmp.height)
-        val w = max(1, (bmp.width * f).roundToInt()).coerceAtMost(side)
-        val h = max(1, (bmp.height * f).roundToInt()).coerceAtMost(side)
-        val scaled = if (w == bmp.width && h == bmp.height) bmp else scaleTo(bmp, w, h)
-        val out = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888)
-        android.graphics.Canvas(out).drawBitmap(scaled, ((side - w) / 2).toFloat(), ((side - h) / 2).toFloat(), null)
-        return out
-    }
-
-    /** Scales to [width] × [height]; area averaging when shrinking, cubic when enlarging. */
-    private fun scaleTo(bmp: Bitmap, width: Int, height: Int): Bitmap {
-        val src = Mat()
-        Utils.bitmapToMat(bmp, src) // premultiplied RGBA: correct for resampling
-        val dst = Mat()
-        val interp = if (width < bmp.width) Imgproc.INTER_AREA else Imgproc.INTER_CUBIC
-        Imgproc.resize(src, dst, Size(width.toDouble(), height.toDouble()), 0.0, 0.0, interp)
-        val out = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        Utils.matToBitmap(dst, out)
-        src.release(); dst.release()
-        return out
-    }
-
-    /**
-     * Rotates [bmp] by [deg] degrees clockwise (bilinear) onto a transparent bitmap large enough
-     * for the whole rotated image.
-     */
-    private fun rotateBitmap(bmp: Bitmap, deg: Float): Bitmap {
-        val m = android.graphics.Matrix().apply { setRotate(deg) }
-        val r = android.graphics.RectF(0f, 0f, bmp.width.toFloat(), bmp.height.toFloat())
-        m.mapRect(r)
-        val w = max(1, ceil(r.width()).toInt())
-        val h = max(1, ceil(r.height()).toInt())
-        m.postTranslate((w - r.width()) / 2 - r.left, (h - r.height()) / 2 - r.top)
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG or android.graphics.Paint.ANTI_ALIAS_FLAG)
-        android.graphics.Canvas(out).drawBitmap(bmp, m, paint)
-        return out
-    }
-
-    /**
-     * [bmp] on the preview background [bg]: the same pattern as on screen, its cells scaled
-     * to the image (about 40 checker cells along the long edge); moving stripes stand still.
-     */
-    private fun withBackground(bmp: Bitmap, bg: PreviewBackground, customArgb: Int): Bitmap {
-        val w = bmp.width; val h = bmp.height
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        CanvasDrawScope().draw(
-            Density(max(w, h) / 480f), LayoutDirection.Ltr, androidx.compose.ui.graphics.Canvas(out.asImageBitmap()),
-            androidx.compose.ui.geometry.Size(w.toFloat(), h.toFloat()),
-        ) {
-            drawPreviewBackground(Rect(0f, 0f, w.toFloat(), h.toFloat()), bg, 0f, Color(customArgb))
-        }
-        android.graphics.Canvas(out).drawBitmap(bmp, 0f, 0f, null)
-        return out
-    }
-
-    /** Crops fully transparent margins (stickers should be tight around their border). */
-    private fun trimTransparent(bmp: Bitmap, padding: Int): Bitmap {
-        val w = bmp.width
-        val h = bmp.height
-        val row = IntArray(w)
-        var top = h; var bottom = -1; var left = w; var right = -1
-        for (y in 0 until h) {
-            bmp.getPixels(row, 0, w, 0, y, w, 1)
-            var first = -1; var last = -1
-            for (x in 0 until w) if ((row[x] ushr 24) > 2) { if (first < 0) first = x; last = x }
-            if (first >= 0) {
-                top = min(top, y); bottom = y
-                left = min(left, first); right = max(right, last)
-            }
-        }
-        if (bottom < 0) return bmp
-        val l = max(0, left - padding); val t = max(0, top - padding)
-        val r = min(w - 1, right + padding); val b = min(h - 1, bottom + padding)
-        if (l == 0 && t == 0 && r == w - 1 && b == h - 1) return bmp
-        return Bitmap.createBitmap(bmp, l, t, r - l + 1, b - t + 1)
     }
 
     override fun onCleared() {
