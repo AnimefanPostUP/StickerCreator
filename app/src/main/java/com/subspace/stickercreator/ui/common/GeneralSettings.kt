@@ -1,6 +1,19 @@
 package com.subspace.stickercreator.ui.common
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.platform.LocalDensity
+import com.subspace.stickercreator.data.TileBackground
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -60,6 +73,81 @@ private fun Choice(label: String, selected: Boolean, onClick: () -> Unit) {
     ) {
         RadioButton(selected = selected, onClick = onClick)
         Text(label, fontSize = 13.sp, maxLines = 1)
+    }
+}
+
+/**
+ * Draws the home screen's project picture background ([AppSettings.tileBackground]) behind
+ * the element: solid, checker or gradient.
+ */
+@Composable
+fun Modifier.tileBackground(prefs: AppSettings): Modifier = tileBackground(TileBackground.byId(prefs.tileBackground))
+
+@Composable
+fun Modifier.tileBackground(bg: TileBackground): Modifier {
+    val auto = Color.Black.copy(alpha = 0.45f).compositeOver(MaterialTheme.colorScheme.background)
+    val cell = with(LocalDensity.current) { 9.dp.toPx() }
+    return drawBehind { drawTileBackground(bg, auto, cell) }
+}
+
+private fun DrawScope.drawTileBackground(bg: TileBackground, auto: Color, cell: Float) {
+    val colors = bg.colors.map { Color(it) }
+    when (bg.kind) {
+        TileBackground.Kind.AUTO -> drawRect(auto)
+        TileBackground.Kind.SOLID -> drawRect(colors[0])
+        TileBackground.Kind.CHECKER -> {
+            drawRect(colors[0])
+            var y = 0f
+            var row = 0
+            while (y < size.height) {
+                var x = if (row % 2 == 0) cell else 0f
+                while (x < size.width) {
+                    drawRect(colors[1], Offset(x, y), Size(cell, cell))
+                    x += cell * 2
+                }
+                y += cell; row++
+            }
+        }
+        TileBackground.Kind.GRADIENT -> drawRect(Brush.linearGradient(colors, Offset.Zero, Offset(size.width, size.height)))
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TileBackgroundSetting(prefs: AppSettings, app: AppPrefs) {
+    Heading("Project picture background")
+    Note("Behind the project pictures on the home screen. Auto: a shade darker than the screen.")
+    val groups = listOf(
+        "Colors" to TileBackground.ALL.filter { it.kind == TileBackground.Kind.AUTO || it.kind == TileBackground.Kind.SOLID },
+        "Checker" to TileBackground.ALL.filter { it.kind == TileBackground.Kind.CHECKER },
+        "Gradients" to TileBackground.ALL.filter { it.kind == TileBackground.Kind.GRADIENT },
+    )
+    groups.forEach { (title, list) ->
+        Text(title, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
+        FlowRow(
+            Modifier.padding(top = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            list.forEach { bg ->
+                val selected = prefs.tileBackground == bg.id
+                Column(
+                    Modifier.clickable { app.update { it.copy(tileBackground = bg.id) } },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Box(
+                        Modifier.size(38.dp).clip(RoundedCornerShape(8.dp))
+                            .tileBackground(bg)
+                            .border(
+                                if (selected) 3.dp else 1.dp,
+                                if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                                RoundedCornerShape(8.dp),
+                            ),
+                    )
+                    Text(bg.label, fontSize = 10.sp, fontWeight = if (selected) FontWeight.Bold else null)
+                }
+            }
+        }
     }
 }
 
@@ -203,6 +291,8 @@ fun GeneralSettings(prefs: AppSettings, app: AppPrefs, presets: List<Preset>) {
     ExportSettings(prefs, app)
     SectionDivider()
     AutoPresetSetting(prefs, app, presets)
+    SectionDivider()
+    TileBackgroundSetting(prefs, app)
     SectionDivider()
     Heading("Controls")
     CompactToggle("Reset sliders with a double tap (hide reset buttons)", prefs.doubleTapReset) { v ->

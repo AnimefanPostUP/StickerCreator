@@ -483,6 +483,9 @@ class Project private constructor(val dir: File, manifest: ProjectManifest) : Au
         private const val FRAMES = "frames"
         const val SOURCE = "source.jpg"
         const val PREVIEW = "preview.jpg"
+        /** The finished sticker (transparent, fitted into a square) for the project list. */
+        const val ICON = "icon.png"
+        const val ICON_SIZE = 128
         const val MASK = "mask.png"
         private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 

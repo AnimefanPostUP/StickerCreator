@@ -129,6 +129,15 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import com.subspace.stickercreator.data.ProjectMeta
+import com.subspace.stickercreator.ui.common.tileBackground
+import com.subspace.stickercreator.data.IconFrame
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Checklist
@@ -175,7 +184,10 @@ private class ProjectItem(
 private class FolderInput(val rename: String? = null, val moveProjects: List<File> = emptyList())
 
 /** How a folder is drawn: [color] (null = theme default) and its picture. */
-private class FolderLook(val color: Color?, val icon: Bitmap?)
+internal class FolderLook(val color: Color?, val icon: Bitmap?)
+
+/** A picture being placed into [folder]'s icon; [newSource]: not stored yet. */
+private class IconEdit(val folder: String, val source: Bitmap, val initial: IconFrame?, val newSource: Boolean)
 
 /** Text to type before several projects are deleted at once. */
 private const val MASS_DELETE_PHRASE = "YES Delete"
@@ -224,6 +236,7 @@ fun HomeScreen(
     fun setViewAll(v: Boolean) { viewAll = v; folder = null; prefs.edit().putBoolean("viewAll", v).apply() }
     var styling by remember { mutableStateOf<String?>(null) } // folder whose icon & color are edited
     var iconFor by remember { mutableStateOf<String?>(null) } // folder waiting for a picked picture
+    var iconEdit by remember { mutableStateOf<IconEdit?>(null) } // picture being placed in the icon
     var menuFor by remember { mutableStateOf<String?>(null) } // project (dir name) with its popup open
     var folderMenu by remember { mutableStateOf<String?>(null) }
     var renaming by remember { mutableStateOf<ProjectItem?>(null) }
@@ -266,7 +279,8 @@ fun HomeScreen(
     LaunchedEffect(reload) {
         val (list, all, looks) = withContext(Dispatchers.IO) {
             val items = Project.list(WorkFiles.projectsDir(ctx)).map { (dir, m) ->
-                val f = File(dir, Project.PREVIEW)
+                // the finished sticker (written by the editor), else the photo
+                val f = File(dir, Project.ICON).takeIf { it.exists() } ?: File(dir, Project.PREVIEW)
                 ProjectItem(
                     dir, m, if (f.exists()) runCatching { BitmapIO.decode(f, 360) }.getOrNull() else null,
                     ProjectStore.meta(dir), ProjectStore.size(dir),
@@ -293,9 +307,27 @@ fun HomeScreen(
         val f = iconFor
         iconFor = null
         if (uri != null && f != null) scope.launch {
-            val r = withContext(Dispatchers.IO) { runCatching { ProjectStore.setFolderIcon(ctx, f, uri) } }
-            r.onFailure { Toast.makeText(ctx, "Could not use the picture: ${it.message}", Toast.LENGTH_LONG).show() }
-            reload++
+            // a new picture: placed in the adjust screen first
+            val r = withContext(Dispatchers.IO) { runCatching { ProjectStore.loadIconSource(ctx, uri) } }
+            r.onSuccess { iconEdit = IconEdit(f, it, null, newSource = true) }
+                .onFailure { Toast.makeText(ctx, "Could not use the picture: ${it.message}", Toast.LENGTH_LONG).show() }
+        }
+    }
+    iconEdit?.let { e ->
+        IconAdjustDialog(
+            source = e.source,
+            initial = e.initial,
+            folderColor = folderLooks[e.folder]?.color ?: MaterialTheme.colorScheme.secondaryContainer,
+            onCancel = { iconEdit = null },
+        ) { frame ->
+            iconEdit = null
+            scope.launch {
+                val r = withContext(Dispatchers.IO) {
+                    runCatching { ProjectStore.setFolderIcon(ctx, e.folder, e.source, frame, e.newSource) }
+                }
+                r.onFailure { Toast.makeText(ctx, "Could not save the icon: ${it.message}", Toast.LENGTH_LONG).show() }
+                reload++
+            }
         }
     }
 
@@ -343,6 +375,7 @@ fun HomeScreen(
         if (newOpen) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.surface, label = "bar",
     )
     // what the list shows: everything (all view) or one level (folder view)
+    val tileBg = Modifier.tileBackground(appSettings)
     val shown = if (viewAll) projects else projects.filter { it.meta.folder == folder }
     val shownFolders = if (viewAll || folder != null) emptyList() else folders
     Scaffold(
@@ -377,8 +410,8 @@ fun HomeScreen(
                 title = {
                     // long-press: hidden camera access test (debug)
                     Text(
-                        "Sticker Creator",
-                        Modifier.combinedClickable(onClick = {}, onLongClick = {
+                        "Sticker Creator", maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.combinedClickable(onClick = {}, onLongClick = {
                             scope.launch {
                                 probeResult = "Testing cameras…"
                                 probeResult = runCatching { CameraProbe.run(ctx) }.getOrElse { "Probe failed: ${it.message}" }
@@ -387,6 +420,10 @@ fun HomeScreen(
                     )
                 },
                 actions = {
+                    // the folded "new sticker" panel: its button lives here, so the list gets the room
+                    AnimatedVisibility(visible = !newOpen, enter = fadeIn(), exit = fadeOut()) {
+                        ScanNewButton { setNewOpen(true) }
+                    }
                     IconButton(onClick = { helpOpen = true }) { Icon(Icons.AutoMirrored.Filled.HelpOutline, "Help") }
                     // open a saved project file (.zip) as a new project
                     IconButton(onClick = {
@@ -472,11 +509,14 @@ fun HomeScreen(
                         }
                     }
                 }
+                val gap = if (columns >= 5) 6.dp else 10.dp
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(columns),
                     modifier = Modifier.fillMaxWidth().weight(1f).padding(horizontal = 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(if (columns >= 5) 6.dp else 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(if (columns >= 5) 6.dp else 10.dp),
+                    // a little room below the Folders / All bar: 1.5 x the gap between the items
+                    contentPadding = PaddingValues(top = gap * 1.5f),
+                    verticalArrangement = Arrangement.spacedBy(gap),
+                    horizontalArrangement = Arrangement.spacedBy(gap),
                 ) {
                     items(shownFolders, key = { "folder:$it" }) { f ->
                         val count = projects.count { it.meta.folder == f }
@@ -489,7 +529,8 @@ fun HomeScreen(
                             DropdownMenu(expanded = folderMenu == f, onDismissRequest = { folderMenu = null }) {
                                 MenuItem(Icons.Filled.Edit, "Rename") { folderMenu = null; folderInput = FolderInput(rename = f) }
                                 MenuItem(Icons.Filled.Palette, "Icon & color") { folderMenu = null; styling = f }
-                                MenuItem(Icons.Filled.FolderOff, "Remove folder") { folderMenu = null; confirmDeleteFolder = f }
+                                HorizontalDivider()
+                                MenuItem(Icons.Filled.FolderOff, "Remove folder", MaterialTheme.colorScheme.error) { folderMenu = null; confirmDeleteFolder = f }
                             }
                         }
                     }
@@ -523,6 +564,7 @@ fun HomeScreen(
                             ProjectEntry(
                                 p, columns,
                                 folderLabel = p.meta.folder.takeIf { viewAll },
+                                tileBg = tileBg,
                                 selected = name in selection, selecting = selecting,
                                 dragged = drag.active && name in drag.ids,
                                 gesture = gesture,
@@ -747,9 +789,24 @@ fun HomeScreen(
                 iconFor = f
                 iconPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             },
+            onAdjustIcon = {
+                scope.launch {
+                    // the stored original picture (icons from before: the icon itself)
+                    val edit = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val info = ProjectStore.folderInfos(ctx).first { it.name == f }
+                            val src = ProjectStore.folderIconSource(ctx, info)
+                            val file = src ?: ProjectStore.folderIconFile(ctx, info) ?: error("No picture")
+                            IconEdit(f, BitmapIO.decode(file, 1600), info.iconFrame.takeIf { src != null }, newSource = src == null)
+                        }
+                    }
+                    edit.onSuccess { iconEdit = it }
+                        .onFailure { Toast.makeText(ctx, "Could not open the picture: ${it.message}", Toast.LENGTH_LONG).show() }
+                }
+            },
             onRemoveIcon = {
                 scope.launch {
-                    withContext(Dispatchers.IO) { ProjectStore.setFolderIcon(ctx, f, null) }
+                    withContext(Dispatchers.IO) { ProjectStore.removeFolderIcon(ctx, f) }
                     reload++
                 }
             },
@@ -769,7 +826,7 @@ fun HomeScreen(
                     ProjectStore.deleteFolder(ctx, f)
                     confirmDeleteFolder = null
                     reload++
-                }) { Text("Remove") }
+                }, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Remove") }
             },
             dismissButton = { TextButton(onClick = { confirmDeleteFolder = null }) { Text("Cancel") } },
         )
@@ -912,6 +969,8 @@ private fun ProjectEntry(
     columns: Int,
     /** The project's folder, shown in the "all" view. */
     folderLabel: String?,
+    /** Draws the background behind the picture (setting). */
+    tileBg: Modifier,
     selected: Boolean,
     selecting: Boolean,
     /** Being dragged: shown faded. */
@@ -930,7 +989,7 @@ private fun ProjectEntry(
     if (columns > 1) {
         Box(
             fade.aspectRatio(1f).clip(RoundedCornerShape(10.dp))
-                .background(if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant)
+                .then(if (selected) Modifier.background(MaterialTheme.colorScheme.primaryContainer) else tileBg)
                 .then(if (selected) Modifier.border(3.dp, primary, RoundedCornerShape(10.dp)) else Modifier)
                 .clickable(onClick = onOpen)
                 .then(gesture),
@@ -960,8 +1019,8 @@ private fun ProjectEntry(
             Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                 p.thumb?.let {
                     Image(
-                        it.asImageBitmap(), null, contentScale = ContentScale.Crop,
-                        modifier = Modifier.size(56.dp).clip(RoundedCornerShape(8.dp)),
+                        it.asImageBitmap(), null, contentScale = ContentScale.Fit,
+                        modifier = Modifier.size(56.dp).clip(RoundedCornerShape(8.dp)).then(tileBg).padding(2.dp),
                     )
                     Spacer(Modifier.width(12.dp))
                 }
@@ -1077,27 +1136,33 @@ private fun DragPreview(drag: DragState, rootOrigin: Offset) {
     }
 }
 
+@Composable
+internal fun FolderGlyph(look: FolderLook?, size: Dp, tint: Color) = FolderGlyph(look, tint, Modifier.size(size))
+
 /**
- * The folder symbol in [tint]; a folder picture sits on top of it, sticking out above the
- * folder like a photo put into it.
+ * The folder symbol in [tint], square, filling [modifier]'s size; the folder's picture covers
+ * the whole folder, cut to its shape (see-through parts show the folder color). [inside] is laid
+ * out over the folder's body (e.g. the project count).
  */
 @Composable
-private fun FolderGlyph(look: FolderLook?, size: Dp, tint: Color) {
-    val icon = look?.icon
-    Box(Modifier.size(size), contentAlignment = Alignment.BottomCenter) {
-        Icon(
-            Icons.Filled.Folder, null, tint = tint,
-            modifier = if (icon != null) Modifier.size(size * 0.82f) else Modifier.fillMaxSize(),
-        )
-        if (icon != null) {
-            val corner = RoundedCornerShape(size * 0.12f)
+internal fun FolderGlyph(look: FolderLook?, tint: Color, modifier: Modifier, inside: @Composable BoxScope.() -> Unit = {}) {
+    BoxWithConstraints(modifier.aspectRatio(1f)) {
+        // Icons.Filled.Folder (24 units): the folder spans x 2..22, y 4..20; its body y 6..20
+        val u = minOf(maxWidth, maxHeight) / 24f
+        Icon(Icons.Filled.Folder, null, tint = tint, modifier = Modifier.fillMaxSize())
+        look?.icon?.let {
             Image(
-                icon.asImageBitmap(), null, contentScale = ContentScale.Crop,
-                modifier = Modifier.align(Alignment.TopCenter).size(size * 0.62f)
-                    .border(maxOf(1.dp, size * 0.03f), MaterialTheme.colorScheme.surface, corner)
-                    .clip(corner),
+                it.asImageBitmap(), null, contentScale = ContentScale.Crop,
+                modifier = Modifier.offset(x = u * FolderShape.LEFT, y = u * FolderShape.TOP)
+                    .size(width = u * FolderShape.WIDTH, height = u * FolderShape.HEIGHT)
+                    .clip(FolderShape),
             )
         }
+        Box(
+            Modifier.offset(x = u * 3.2f, y = u * 8f).size(width = u * 17.6f, height = u * 10.8f),
+            contentAlignment = Alignment.Center,
+            content = inside,
+        )
     }
 }
 
@@ -1123,20 +1188,32 @@ private fun FolderEntry(
     val onContainer = if (c != null && !hovered) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSecondaryContainer
     val glyphTint = c ?: onContainer
     if (columns > 1) {
-        Column(
+        // the folder symbol is the whole tile; its name sits in the strip below the folder body
+        Box(
             Modifier.aspectRatio(1f).then(glow).clip(RoundedCornerShape(10.dp))
-                .background(container)
-                .combinedClickable(onClick = onOpen, onLongClick = onMenu)
-                .padding(4.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
+                .background(if (hovered) MaterialTheme.colorScheme.primary.copy(alpha = 0.18f) else Color.Transparent)
+                .combinedClickable(onClick = onOpen, onLongClick = onMenu),
         ) {
-            FolderGlyph(look, when (columns) { 3 -> 60.dp; 4 -> 46.dp; else -> 30.dp }, glyphTint)
+            val folderColor = when {
+                hovered -> MaterialTheme.colorScheme.primary
+                c != null -> c
+                else -> MaterialTheme.colorScheme.secondaryContainer
+            }
+            FolderGlyph(look, folderColor, Modifier.fillMaxSize()) {
+                if (look?.icon == null && columns <= 4) {
+                    Text(
+                        "$count", fontSize = if (columns == 3) 15.sp else 12.sp, fontWeight = FontWeight.Medium,
+                        color = if (c != null && !hovered) Color.Black.copy(alpha = 0.6f) else MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                }
+            }
             Text(
                 name, fontSize = if (columns >= 5) 9.sp else 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                color = onContainer, fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Medium,
+                textAlign = TextAlign.Center, lineHeight = 12.sp,
+                modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().fillMaxHeight(4f / 24f)
+                    .wrapContentHeight(Alignment.CenterVertically).padding(horizontal = 4.dp),
             )
-            if (columns <= 3) Text(if (count == 1) "1 project" else "$count projects", fontSize = 9.sp, color = onContainer)
         }
     } else {
         Card(
@@ -1146,9 +1223,7 @@ private fun FolderEntry(
             colors = CardDefaults.cardColors(containerColor = container, contentColor = onContainer),
         ) {
             Row(Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(56.dp, 52.dp), contentAlignment = Alignment.Center) {
-                    FolderGlyph(look, 50.dp, glyphTint)
-                }
+                FolderGlyph(look, 60.dp, glyphTint)
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
                     Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
@@ -1211,30 +1286,21 @@ private fun TopDropPanel(open: Boolean, onOpenChange: (Boolean) -> Unit, content
                 }
             }
         }
-        AnimatedVisibility(
-            visible = !open,
-            enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
-            exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(),
-        ) {
-            Box(
-                Modifier.fillMaxWidth().padding(top = 6.dp)
-                    .draggable(
-                        rememberDraggableState { d -> scope.launch { pull.snapTo((pull.value + d).coerceAtLeast(0f)) } },
-                        Orientation.Vertical,
-                        onDragStopped = {
-                            if (pull.value > threshold / 2) onOpenChange(true)
-                            pull.snapTo(0f)
-                        },
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                FilledTonalButton(onClick = { onOpenChange(true) }) {
-                    Icon(Icons.Filled.KeyboardArrowDown, null, modifier = Modifier.size(20.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Scan New")
-                }
-            }
-        }
+        // folded: only the "Scan New" button in the top bar ([ScanNewButton]) is left
+    }
+}
+
+/** In the top bar while the "new sticker" panel is folded: opens it again. */
+@Composable
+private fun ScanNewButton(onClick: () -> Unit) {
+    FilledTonalButton(
+        onClick = onClick,
+        contentPadding = PaddingValues(start = 8.dp, end = 12.dp),
+        modifier = Modifier.height(36.dp),
+    ) {
+        Icon(Icons.Filled.KeyboardArrowDown, null, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(4.dp))
+        Text("Scan New", fontSize = 13.sp, maxLines = 1)
     }
 }
 
@@ -1252,6 +1318,7 @@ private fun FolderStyleDialog(
     icon: Bitmap?,
     onDismiss: () -> Unit,
     onPickIcon: () -> Unit,
+    onAdjustIcon: () -> Unit,
     onRemoveIcon: () -> Unit,
     onColor: (Color?) -> Unit,
 ) {
@@ -1261,7 +1328,7 @@ private fun FolderStyleDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    FolderGlyph(FolderLook(color, icon), 96.dp, color ?: MaterialTheme.colorScheme.onSecondaryContainer)
+                    FolderGlyph(FolderLook(color, icon), 150.dp, color ?: MaterialTheme.colorScheme.secondaryContainer)
                 }
                 Text("Icon", style = MaterialTheme.typography.labelLarge)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1270,7 +1337,10 @@ private fun FolderStyleDialog(
                         Spacer(Modifier.width(6.dp))
                         Text(if (icon == null) "Choose picture" else "Change")
                     }
-                    if (icon != null) TextButton(onClick = onRemoveIcon) { Text("Remove") }
+                    if (icon != null) {
+                        OutlinedButton(onClick = onAdjustIcon, contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Adjust") }
+                        TextButton(onClick = onRemoveIcon, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Remove") }
+                    }
                 }
                 Text("Color", style = MaterialTheme.typography.labelLarge)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

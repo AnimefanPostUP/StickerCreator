@@ -94,6 +94,44 @@ fun formatBytesRough(b: Long): String = when {
     else -> "≈ %.1f MB".format(b / 1_000_000f)
 }
 
+/**
+ * A background for the project pictures on the home screen: [AUTO] (a shade darker than the
+ * screen), a solid color, a checker of two colors, or a diagonal gradient through [colors].
+ */
+data class TileBackground(val id: String, val label: String, val kind: Kind, val colors: List<Int> = emptyList()) {
+    enum class Kind { AUTO, SOLID, CHECKER, GRADIENT }
+
+    companion object {
+        private fun c(v: Long) = v.toInt()
+        val AUTO = TileBackground("auto", "Auto", Kind.AUTO)
+        val ALL = listOf(
+            AUTO,
+            TileBackground("black", "Black", Kind.SOLID, listOf(c(0xFF000000))),
+            TileBackground("charcoal", "Charcoal", Kind.SOLID, listOf(c(0xFF1C1C1E))),
+            TileBackground("navy", "Navy", Kind.SOLID, listOf(c(0xFF141A2E))),
+            TileBackground("gray", "Gray", Kind.SOLID, listOf(c(0xFF5C5F66))),
+            TileBackground("light", "Light", Kind.SOLID, listOf(c(0xFFD6D8DC))),
+            TileBackground("white", "White", Kind.SOLID, listOf(c(0xFFFFFFFF))),
+            TileBackground("checker_dark", "Dark", Kind.CHECKER, listOf(c(0xFF2B2C31), c(0xFF1A1B1F))),
+            TileBackground("checker_light", "Bright", Kind.CHECKER, listOf(c(0xFFEDEDED), c(0xFFCFCFCF))),
+            TileBackground("checker_gray", "Gray", Kind.CHECKER, listOf(c(0xFF6E7076), c(0xFF55575C))),
+            TileBackground("checker_navy", "Navy", Kind.CHECKER, listOf(c(0xFF1E2640), c(0xFF141A2E))),
+            TileBackground("checker_mint", "Mint", Kind.CHECKER, listOf(c(0xFFDFF5EA), c(0xFFC2E8D4))),
+            TileBackground("grad_night", "Night", Kind.GRADIENT, listOf(c(0xFF0F1226), c(0xFF2E1F4F))),
+            TileBackground("grad_ocean", "Ocean", Kind.GRADIENT, listOf(c(0xFF0B2A3F), c(0xFF1F7A8C))),
+            TileBackground("grad_steel", "Steel", Kind.GRADIENT, listOf(c(0xFF232526), c(0xFF5A6570))),
+            TileBackground("grad_forest", "Forest", Kind.GRADIENT, listOf(c(0xFF0F2A1D), c(0xFF2F6B45))),
+            TileBackground("grad_sunset", "Sunset", Kind.GRADIENT, listOf(c(0xFFFF9A8B), c(0xFFFF6A88), c(0xFFFF99AC))),
+            TileBackground("grad_peach", "Peach", Kind.GRADIENT, listOf(c(0xFFFFECD2), c(0xFFFCB69F))),
+            TileBackground("grad_mint", "Mint", Kind.GRADIENT, listOf(c(0xFFD4FC79), c(0xFF96E6A1))),
+            TileBackground("grad_sky", "Sky", Kind.GRADIENT, listOf(c(0xFFA1C4FD), c(0xFFC2E9FB))),
+            TileBackground("grad_candy", "Candy", Kind.GRADIENT, listOf(c(0xFFFBC2EB), c(0xFFA6C1EE))),
+        )
+
+        fun byId(id: String) = ALL.find { it.id == id } ?: AUTO
+    }
+}
+
 /** Whether the before/after compare is off, a split bar, or both images side by side. */
 enum class CompareMode { OFF, SPLIT, SIDE_BY_SIDE }
 
@@ -153,6 +191,8 @@ data class AppSettings(
     /** Editor rotate mode: the angle moves in steps of [rotateSnapStep] degrees (off = free). */
     val rotateSnap: Boolean = true,
     val rotateSnapStep: Float = 5f,
+    /** Home screen: background behind the project pictures, a [TileBackground.id]. */
+    val tileBackground: String = TileBackground.AUTO.id,
 ) {
     companion object {
         val ROTATE_SNAP_STEPS = listOf(1f, 5f, 15f, 45f, 90f)

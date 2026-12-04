@@ -136,6 +136,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     private val renderer = GpuRenderer()
     private val mutex = Mutex()
     private val renderRequests = MutableStateFlow(0L)
+    private val iconRequests = MutableStateFlow(0L)
 
     // Undo/redo: snapshots of the complete editor state.
     private val history = ArrayList<EditorDoc>()
@@ -149,6 +150,14 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 if (v == 0L) return@collectLatest
                 delay(12)
                 render()
+            }
+        }
+        // the project's picture on the home screen: the latest result, once the edits pause
+        viewModelScope.launch(Dispatchers.Default) {
+            iconRequests.collectLatest { v ->
+                if (v == 0L) return@collectLatest
+                delay(ICON_DELAY_MS)
+                runCatching { writeProjectIcon() }.onFailure { Log.w(EXPORT_TAG, "project icon failed", it) }
             }
         }
         // editor resolution changed: reload the image at the new size
@@ -258,6 +267,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 renderer.render(layers, doc.settings, view)
             }
         }
+        if (bmp.isSuccess) iconRequests.update { it + 1 }
         _ui.update {
             it.copy(
                 preview = bmp.getOrNull() ?: it.preview,
@@ -267,6 +277,25 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 message = bmp.exceptionOrNull()?.let { e -> "Render failed: ${e.message}" } ?: it.message,
             )
         }
+    }
+
+    /**
+     * Renders the sticker as it would be saved (no editor overlays, rotation applied), trims it
+     * and fits it, unsqueezed and centered, into a transparent [Project.ICON_SIZE] square:
+     * the project's picture in the home screen list.
+     */
+    private suspend fun writeProjectIcon() {
+        val dir = projectDir ?: return
+        val state = _ui.value
+        if (state.cleanup != null) return // (a different view: written once it is done)
+        val out = mutex.withLock {
+            val p = pipeline ?: return
+            val doc = state.doc.effective()
+            renderer.render(p.prepare(doc), doc.settings)
+        }
+        var b = trimTransparent(out, padding = 0)
+        if (state.doc.rotation != 0f) b = trimTransparent(rotateBitmap(b, state.doc.rotation), padding = 0)
+        BitmapIO.savePng(fitSquare(b, Project.ICON_SIZE), File(dir, Project.ICON))
     }
 
     // ---------------- editing + history ----------------
@@ -794,6 +823,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         private const val EXPORT_OVERSAMPLE = 1.25f
         private const val MAX_HISTORY = 100
         private const val THUMB_MAX = 220
+        /** Pause after the last change before the project's picture is updated. */
+        private const val ICON_DELAY_MS = 700L
     }
 }
 

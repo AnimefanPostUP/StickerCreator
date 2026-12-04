@@ -2,6 +2,9 @@ package com.subspace.stickercreator.data
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Matrix
+import android.graphics.Paint
 import com.subspace.stickercreator.image.BitmapIO
 import android.net.Uri
 import com.subspace.stickercreator.scan.Project
@@ -20,9 +23,29 @@ data class ProjectMeta(
     val folder: String? = null,
 )
 
-/** A folder: its name, color ([color] ARGB, null = default) and picture ([icon] file name). */
+/**
+ * A folder: its name, color ([color] ARGB, null = default) and picture: [icon] is the finished
+ * icon, [iconSource] the picture it was cut from with [iconFrame] (to adjust it again).
+ */
 @Serializable
-data class FolderInfo(val name: String, val color: Int? = null, val icon: String? = null)
+data class FolderInfo(
+    val name: String,
+    val color: Int? = null,
+    val icon: String? = null,
+    val iconSource: String? = null,
+    val iconFrame: IconFrame? = null,
+)
+
+/**
+ * How a picture sits in the icon box (aspect [FOLDER_ICON_ASPECT]): [zoom] 1 = it just covers
+ * the box (below 1 it gets smaller than the box, the rest stays transparent); [x], [y] = its
+ * center's offset from the box's center, in box widths.
+ */
+@Serializable
+data class IconFrame(val zoom: Float = 1f, val x: Float = 0f, val y: Float = 0f)
+
+/** Width / height of a folder icon: the folder symbol it fills (and is cut to the shape of). */
+const val FOLDER_ICON_ASPECT = 20f / 16f
 
 /**
  * Titles, folders and project files (.zip archives of a project's folder).
@@ -101,7 +124,7 @@ object ProjectStore {
     /** Removes the folder; its projects move to the top level (nothing is deleted). */
     fun deleteFolder(ctx: Context, name: String) {
         val list = folderInfos(ctx)
-        list.find { it.name == name }?.let { folderIconFile(ctx, it)?.delete() }
+        list.find { it.name == name }?.let { deleteIconFiles(ctx, it) }
         saveFolders(ctx, list.filter { it.name != name })
         forEachProject(ctx) { d, m -> if (m.folder == name) saveMeta(d, m.copy(folder = null)) }
     }
@@ -113,26 +136,65 @@ object ProjectStore {
 
     fun folderIconFile(ctx: Context, info: FolderInfo): File? = info.icon?.let { File(iconsDir(ctx), it) }?.takeIf { it.exists() }
 
-    /** Uses the picture at [uri] (square crop, small) as the folder's icon; null removes it. */
-    fun setFolderIcon(ctx: Context, name: String, uri: Uri?) {
-        val old = folderInfos(ctx).find { it.name == name }
-        old?.let { folderIconFile(ctx, it)?.delete() }
-        if (uri == null) { updateFolder(ctx, name) { it.copy(icon = null) }; return }
+    /** The picture the folder's icon was cut from, or null (none / icon from an older version). */
+    fun folderIconSource(ctx: Context, info: FolderInfo): File? =
+        info.iconSource?.let { File(iconsDir(ctx), it) }?.takeIf { it.exists() }
+
+    /** Loads a picture (e.g. from the gallery) to cut an icon from. */
+    fun loadIconSource(ctx: Context, uri: Uri): Bitmap {
         val tmp = WorkFiles.importUri(ctx, uri)
         try {
-            val bmp = BitmapIO.decode(tmp, ICON_SIZE * 2)
-            val side = minOf(bmp.width, bmp.height)
-            val square = Bitmap.createBitmap(bmp, (bmp.width - side) / 2, (bmp.height - side) / 2, side, side)
-            val icon = Bitmap.createScaledBitmap(square, ICON_SIZE, ICON_SIZE, true)
-            val file = "icon_${System.currentTimeMillis()}.png"
-            BitmapIO.savePng(icon, File(iconsDir(ctx), file))
-            updateFolder(ctx, name) { it.copy(icon = file) }
+            return BitmapIO.decode(tmp, ICON_SOURCE_MAX)
         } finally {
             tmp.delete()
         }
     }
 
-    private const val ICON_SIZE = 256
+    /**
+     * Cuts the folder's icon from [source] as placed by [frame] and stores it. [newSource]: the
+     * picture is new and is stored too (otherwise the stored one is kept).
+     */
+    fun setFolderIcon(ctx: Context, name: String, source: Bitmap, frame: IconFrame, newSource: Boolean) {
+        val old = folderInfos(ctx).find { it.name == name }
+        old?.let { folderIconFile(ctx, it)?.delete() }
+        val stamp = System.currentTimeMillis()
+        val iconName = "icon_$stamp.png"
+        BitmapIO.savePng(renderIcon(source, frame, ICON_W, ICON_H), File(iconsDir(ctx), iconName))
+        var srcName = old?.iconSource
+        if (newSource || srcName == null) {
+            old?.let { folderIconSource(ctx, it)?.delete() }
+            srcName = "src_$stamp.png"
+            BitmapIO.savePng(source, File(iconsDir(ctx), srcName))
+        }
+        updateFolder(ctx, name) { it.copy(icon = iconName, iconSource = srcName, iconFrame = frame) }
+    }
+
+    fun removeFolderIcon(ctx: Context, name: String) {
+        folderInfos(ctx).find { it.name == name }?.let { deleteIconFiles(ctx, it) }
+        updateFolder(ctx, name) { it.copy(icon = null, iconSource = null, iconFrame = null) }
+    }
+
+    private fun deleteIconFiles(ctx: Context, info: FolderInfo) {
+        folderIconFile(ctx, info)?.delete()
+        folderIconSource(ctx, info)?.delete()
+    }
+
+    /** [source] placed by [frame] into a transparent [w] x [h] image. */
+    fun renderIcon(source: Bitmap, frame: IconFrame, w: Int, h: Int): Bitmap {
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val cover = maxOf(w.toFloat() / source.width, h.toFloat() / source.height)
+        val d = cover * frame.zoom
+        val m = Matrix().apply {
+            postScale(d, d)
+            postTranslate(w / 2f + frame.x * w - source.width * d / 2f, h / 2f + frame.y * w - source.height * d / 2f)
+        }
+        Canvas(out).drawBitmap(source, m, Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG))
+        return out
+    }
+
+    private const val ICON_W = 440
+    private val ICON_H = (ICON_W / FOLDER_ICON_ASPECT).toInt()
+    private const val ICON_SOURCE_MAX = 1600
 
     private fun forEachProject(ctx: Context, f: (File, ProjectMeta) -> Unit) {
         WorkFiles.projectsDir(ctx).listFiles { d -> d.isDirectory && !d.name.startsWith(".") }.orEmpty().forEach { f(it, meta(it)) }
