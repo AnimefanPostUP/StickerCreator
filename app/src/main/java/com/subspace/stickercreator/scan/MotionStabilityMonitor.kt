@@ -34,6 +34,8 @@ data class MotionSnapshot(
     val rotation: FloatArray? = null,
     val rawGravity: FloatArray? = null,
     val calibration: LevelCal = LevelCal.NONE,
+    /** Size of the leveling offset in use, degrees (0 = none). */
+    val calibrationDeg: Float = 0f,
 ) {
     val isStable get() = stableForMs >= STABLE_MS
 
@@ -83,6 +85,7 @@ class MotionStabilityMonitor(context: Context) : SensorEventListener {
     private var gravity: FloatArray? = null
     private var rawGravity: FloatArray? = null
     private var calibration = LevelCal.NONE
+    private var calibrationDeg = 0f
 
     /**
      * Leveling offset (device x / y, m/s²) used only while this monitor lives (one camera
@@ -114,6 +117,7 @@ class MotionStabilityMonitor(context: Context) : SensorEventListener {
                     s.levelCalibrated -> { calibration = LevelCal.SAVED; s.levelBiasX to s.levelBiasY }
                     else -> { calibration = LevelCal.NONE; 0f to 0f }
                 }
+                calibrationDeg = Math.toDegrees(kotlin.math.atan((sqrt(bx * bx + by * by) / 9.81f).toDouble())).toFloat()
                 gravity = floatArrayOf(raw[0] - bx, raw[1] - by, raw[2])
             }
             Sensor.TYPE_GAME_ROTATION_VECTOR -> {
@@ -139,6 +143,7 @@ class MotionStabilityMonitor(context: Context) : SensorEventListener {
             rotation = rotation,
             rawGravity = rawGravity,
             calibration = calibration,
+            calibrationDeg = calibrationDeg,
         )
     }
 

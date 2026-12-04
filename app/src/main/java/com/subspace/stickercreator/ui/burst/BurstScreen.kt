@@ -63,8 +63,8 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.subspace.stickercreator.scan.MotionStabilityMonitor
-import com.subspace.stickercreator.scan.LevelCal
-import com.subspace.stickercreator.ui.common.LevelButton
+import com.subspace.stickercreator.ui.common.LevelMenu
+import com.subspace.stickercreator.ui.common.VisualLevelingPanel
 import com.subspace.stickercreator.ui.common.LevelingPanel
 import com.subspace.stickercreator.ui.common.levelText
 import com.subspace.stickercreator.ui.common.CameraPermissionGate
@@ -82,6 +82,7 @@ fun BurstScreen(onDone: (projectId: String) -> Unit, onBack: () -> Unit, vm: Bur
     var rig by remember { mutableStateOf<CameraRig?>(null) }
     var customDialog by remember { mutableStateOf(false) }
     var leveling by remember { mutableStateOf(false) }
+    var visualLeveling by remember { mutableStateOf(false) }
     DisposableEffect(Unit) {
         monitor.start()
         onDispose { monitor.stop() }
@@ -94,7 +95,7 @@ fun BurstScreen(onDone: (projectId: String) -> Unit, onBack: () -> Unit, vm: Bur
     BackHandler(enabled = working) { /* finish first; the burst is quick */ }
     // After the target shot: back = start over instead of leaving the screen
     BackHandler(enabled = ui.phase == BurstViewModel.Phase.ADJUST || ui.phase == BurstViewModel.Phase.AIM) { vm.reset() }
-    BackHandler(enabled = leveling) { leveling = false }
+    BackHandler(enabled = leveling || visualLeveling) { leveling = false; visualLeveling = false }
 
     CameraPermissionGate {
         val preview = ui.targetPreview
@@ -143,7 +144,7 @@ fun BurstScreen(onDone: (projectId: String) -> Unit, onBack: () -> Unit, vm: Bur
                         enabled = !working,
                     ) { Icon(Icons.Filled.Close, "Cancel", tint = Color.White) }
                     Text("Detail burst", color = Color.White, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                    LevelButton(motion.calibration != LevelCal.NONE, enabled = ui.phase == BurstViewModel.Phase.READY) { leveling = true }
+                    LevelMenu(monitor, enabled = ui.phase == BurstViewModel.Phase.READY, onSensor = { leveling = true }, onVisual = { visualLeveling = true })
                     StabilityBadge(motion.score, motion.isStable)
                 }
                 Text(
@@ -290,6 +291,7 @@ fun BurstScreen(onDone: (projectId: String) -> Unit, onBack: () -> Unit, vm: Bur
                 }
             }
             if (leveling) LevelingPanel(monitor, onClose = { leveling = false })
+            if (visualLeveling) VisualLevelingPanel(monitor, rig, onClose = { visualLeveling = false })
         }
     }
 }

@@ -126,6 +126,29 @@ private fun quarterTurn(deg: Float): Float? {
     return n * 90f
 }
 
+/**
+ * Vibration + beep for the leveling steps (the screen may face the table): once = next step,
+ * three times = done. Alarm usage / stream: not muted by touch feedback or silent mode.
+ */
+@Composable
+fun rememberLevelSignal(sound: Boolean = true): (done: Boolean) -> Unit {
+    val ctx = LocalContext.current
+    val vibrator = remember { ctx.getSystemService(VibratorManager::class.java)?.defaultVibrator }
+    // sound only where the screen cannot be seen (screen-down)
+    val tone = remember(sound) { if (sound) runCatching { ToneGenerator(AudioManager.STREAM_ALARM, 80) }.getOrNull() else null }
+    DisposableEffect(tone) { onDispose { tone?.release() } }
+    return remember(tone) {
+        { done ->
+            vibrator?.takeIf { it.hasVibrator() }?.let { v ->
+                val effect = if (done) VibrationEffect.createWaveform(longArrayOf(0, 150, 120, 150, 120, 150), -1)
+                    else VibrationEffect.createOneShot(400, VibrationEffect.DEFAULT_AMPLITUDE)
+                runCatching { v.vibrate(effect, VibrationAttributes.createForUsage(VibrationAttributes.USAGE_ALARM)) }
+            }
+            runCatching { tone?.startTone(if (done) ToneGenerator.TONE_PROP_ACK else ToneGenerator.TONE_PROP_BEEP, if (done) 500 else 250) }
+        }
+    }
+}
+
 private enum class LevelStep { INTRO, FIRST, SECOND, RESULT }
 
 /**
@@ -183,17 +206,6 @@ private suspend fun measureStill(
 private fun spread(win: Collection<FloatArray>): Float =
     (0..2).maxOf { a -> win.maxOf { it[a] } - win.minOf { it[a] } }
 
-/** Top-bar button of the camera screens that opens the leveling. */
-@Composable
-fun LevelButton(calibrated: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
-    IconButton(onClick = onClick, enabled = enabled) {
-        Icon(
-            Icons.Filled.Straighten, "Leveling calibration",
-            tint = if (calibrated) Color(0xFF7CFFB2) else Color.White,
-        )
-    }
-}
-
 /**
  * Leveling calibration over the camera: a live bubble level and the two measuring positions
  * (both automatic; it vibrates and beeps when each is done, as the screen faces the table). "Use" applies
@@ -218,20 +230,8 @@ fun LevelingPanel(monitor: MotionStabilityMonitor, onClose: () -> Unit) {
     val onProgress: (Float, Float?) -> Unit = { p, j -> progress = p; jitter = j }
     val flatBack = prefs.levelFlatBack
     var flatBackWarning by remember { mutableStateOf(false) }
-    val vibrator = remember { ctx.getSystemService(VibratorManager::class.java)?.defaultVibrator }
-    // alarm stream: still audible when the phone is set to silent / vibrate (a short beep only)
-    val tone = remember { runCatching { ToneGenerator(AudioManager.STREAM_ALARM, 80) }.getOrNull() }
-    DisposableEffect(Unit) { onDispose { tone?.release() } }
-    /** Vibration + beep. Once: position 1 measured, turn it. Three times: done, pick it up. */
-    fun signal(done: Boolean) {
-        vibrator?.takeIf { it.hasVibrator() }?.let { v ->
-            val effect = if (done) VibrationEffect.createWaveform(longArrayOf(0, 150, 120, 150, 120, 150), -1)
-                else VibrationEffect.createOneShot(400, VibrationEffect.DEFAULT_AMPLITUDE)
-            // alarm usage: not muted by the touch-feedback setting like an unlabeled vibration
-            runCatching { v.vibrate(effect, VibrationAttributes.createForUsage(VibrationAttributes.USAGE_ALARM)) }
-        }
-        runCatching { tone?.startTone(if (done) ToneGenerator.TONE_PROP_ACK else ToneGenerator.TONE_PROP_BEEP, if (done) 500 else 250) }
-    }
+    // on its back the screen is in view: vibration is enough
+    val signal = rememberLevelSignal(sound = !flatBack)
 
     // the measuring runs as its own job: changing the step (position 1 -> 2) must not cancel it
     val scope = rememberCoroutineScope()
@@ -245,7 +245,7 @@ fun LevelingPanel(monitor: MotionStabilityMonitor, onClose: () -> Unit) {
         val back = flatBack
         job = scope.launch {
             val (g1, rot1) = measureStill(motionFlow, { it.lyingFlat(back) }, onProgress)
-            signal(done = false)
+            signal(false)
             progress = 0f; jitter = null
             step = LevelStep.SECOND
             // the turn is seen in the orientation; without it, any clearly different still position
@@ -258,7 +258,7 @@ fun LevelingPanel(monitor: MotionStabilityMonitor, onClose: () -> Unit) {
             }
             val (g2, rot2) = measureStill(motionFlow, { m -> m.lyingFlat(back) && turnOf(m) != null }, onProgress)
             val turn = if (rot1 != null && rot2 != null) quarterTurn(turnAboutZ(rot1, rot2)) ?: 180f else 180f
-            signal(done = true)
+            signal(true)
             result = LevelResult.of(g1, g2, turn)
             step = LevelStep.RESULT
         }
@@ -328,13 +328,6 @@ fun LevelingPanel(monitor: MotionStabilityMonitor, onClose: () -> Unit) {
                         )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        if (session != null || prefs.levelCalibrated) {
-                            OutlinedButton(onClick = {
-                                // a session calibration goes first (back to the remembered one), then the remembered one
-                                if (session != null) monitor.sessionBias.value = null
-                                else app.update { it.copy(levelCalibrated = false, levelBiasX = 0f, levelBiasY = 0f) }
-                            }) { Text(if (session != null) "Stop using" else "Reset calibration", color = Color.White) }
-                        }
                         Button(onClick = { startMeasuring() }, enabled = raw != null) { Text("Start") }
                     }
                 }

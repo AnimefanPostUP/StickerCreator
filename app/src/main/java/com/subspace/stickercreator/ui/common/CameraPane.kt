@@ -92,9 +92,10 @@ fun CameraPane(
     var error by remember { mutableStateOf<String?>(null) }
     var openedAt by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     var leveling by remember { mutableStateOf(false) }
+    var visualLeveling by remember { mutableStateOf(false) }
     val shot by rememberUpdatedState(onShot)
 
-    BackHandler(enabled = leveling) { leveling = false }
+    BackHandler(enabled = leveling || visualLeveling) { leveling = false; visualLeveling = false }
     DisposableEffect(Unit) {
         monitor.start()
         onDispose { monitor.stop() }
@@ -102,7 +103,7 @@ fun CameraPane(
 
     fun shoot(waitForStill: Boolean) {
         val r = rig ?: return
-        if (shooting || busy || leveling) return
+        if (shooting || busy || leveling || visualLeveling) return
         shooting = true
         scope.launch {
             if (waitForStill) withTimeoutOrNull(3000) { monitor.state.first { it.isStable } }
@@ -115,8 +116,8 @@ fun CameraPane(
     }
 
     // Auto-shoot: once, as soon as the phone is steady (with a short grace period after opening).
-    LaunchedEffect(rig, auto, leveling) {
-        if (rig == null || !auto || leveling) return@LaunchedEffect
+    LaunchedEffect(rig, auto, leveling, visualLeveling) {
+        if (rig == null || !auto || leveling || visualLeveling) return@LaunchedEffect
         openedAt = SystemClock.elapsedRealtime()
         while (true) {
             delay(100)
@@ -138,7 +139,7 @@ fun CameraPane(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = onCancel) { Icon(Icons.Filled.Close, "Cancel", tint = Color.White) }
                     Text(title, color = Color.White, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                    LevelButton(motion.calibration != LevelCal.NONE, enabled = !shooting && !busy) { leveling = true }
+                    LevelMenu(monitor, enabled = !shooting && !busy, onSensor = { leveling = true }, onVisual = { visualLeveling = true })
                     StabilityBadge(motion.score, motion.isStable)
                 }
                 Text(hint, color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(start = 12.dp, end = 12.dp))
@@ -190,6 +191,7 @@ fun CameraPane(
                 Spacer(Modifier.width(96.dp))
             }
             if (leveling) LevelingPanel(monitor, onClose = { leveling = false })
+            if (visualLeveling) VisualLevelingPanel(monitor, rig, onClose = { visualLeveling = false })
         }
     }
 }
@@ -199,8 +201,8 @@ fun levelText(motion: MotionSnapshot): String {
     val t = motion.tiltDeg ?: return ""
     return "  ·  tilt %.0f°".format(t) + when (motion.calibration) {
         LevelCal.NONE -> ""
-        LevelCal.SESSION -> " (level calibrated, this session)"
-        LevelCal.SAVED -> " (level calibrated)"
+        LevelCal.SESSION -> "  ·  offset %.1f° (this session)".format(motion.calibrationDeg)
+        LevelCal.SAVED -> "  ·  offset %.1f°".format(motion.calibrationDeg)
     }
 }
 
