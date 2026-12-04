@@ -93,6 +93,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val exportStep: String = "",
         /** Result of the last export, shown in a dialog until dismissed. */
         val exportResult: ExportResult? = null,
+        /** A sticker rendered for sharing (content Uri + MIME), waiting for the share sheet. */
+        val shareRequest: Pair<Uri, String>? = null,
         val message: String? = null,
         val canUndo: Boolean = false,
         val canRedo: Boolean = false,
@@ -482,6 +484,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearExportResult() = _ui.update { it.copy(exportResult = null) }
 
+    fun clearShareRequest() = _ui.update { it.copy(shareRequest = null) }
+
     /**
      * Before adding shots: store the current selection in the project, so alignment and the
      * paper-light estimate can focus on the drawing.
@@ -506,7 +510,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
      *   [width] is its side length (null = the longer side as rendered)
      */
     /** [fromEditor]: at the editor's resolution, rendered from what the editor has prepared. */
-    fun export(width: Int? = null, square: Boolean = false, fromEditor: Boolean = false) {
+    /** [share]: rendered to the cache and handed to the share sheet instead of the gallery. */
+    fun export(width: Int? = null, square: Boolean = false, fromEditor: Boolean = false, share: Boolean = false) {
         val dir = projectDir ?: return
         if (_ui.value.exporting) return
         _ui.update { it.copy(exporting = true, exportProgress = 0f, exportStep = "Loading full-resolution image…", exportResult = null) }
@@ -594,7 +599,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 step(0.93f, "Saving ${format.label}…")
                 val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
                 val suffix = if (square) "_${final.width}sq" else width?.let { "_$it" } ?: ""
-                BitmapIO.exportToGallery(getApplication(), final, "sticker_$stamp$suffix", format, prefs.exportQuality)
+                if (share) BitmapIO.saveForShare(getApplication(), final, "sticker_$stamp$suffix", format, prefs.exportQuality)
+                else BitmapIO.exportToGallery(getApplication(), final, "sticker_$stamp$suffix", format, prefs.exportQuality)
             }
             result.onSuccess {
                 Log.i(EXPORT_TAG, "saved $it (${ms()} ms)")
@@ -605,9 +611,11 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 it.copy(
                     exporting = false,
                     exportProgress = 1f,
-                    exportedUri = result.getOrNull() ?: it.exportedUri,
-                    exportedMime = if (result.isSuccess) format.mime else it.exportedMime,
-                    exportResult = ExportResult(
+                    exportedUri = (if (share) null else result.getOrNull()) ?: it.exportedUri,
+                    exportedMime = if (result.isSuccess && !share) format.mime else it.exportedMime,
+                    shareRequest = if (share) result.getOrNull()?.let { u -> u to format.mime } else null,
+                    // shared: only a failure is reported
+                    exportResult = if (share && result.isSuccess) null else ExportResult(
                         result.getOrNull(), size.first, size.second,
                         result.exceptionOrNull()?.let { e -> e.message ?: e.javaClass.simpleName },
                         format,

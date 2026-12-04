@@ -10,6 +10,7 @@ import android.graphics.Matrix
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
+import androidx.core.content.FileProvider
 import java.io.File
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -69,12 +70,7 @@ object BitmapIO {
         val uri = requireNotNull(resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)) {
             "MediaStore insert failed"
         }
-        val (cf, q) = when (format) {
-            ExportFormat.PNG -> Bitmap.CompressFormat.PNG to 100
-            ExportFormat.WEBP_LOSSLESS -> Bitmap.CompressFormat.WEBP_LOSSLESS to 100
-            ExportFormat.WEBP -> Bitmap.CompressFormat.WEBP_LOSSY to quality.coerceIn(0, 100)
-            ExportFormat.JPEG -> Bitmap.CompressFormat.JPEG to quality.coerceIn(0, 100)
-        }
+        val (cf, q) = compressFormat(format, quality)
         try {
             resolver.openOutputStream(uri).use { out ->
                 requireNotNull(out)
@@ -88,5 +84,24 @@ object BitmapIO {
         values.put(MediaStore.Images.Media.IS_PENDING, 0)
         resolver.update(uri, values, null, null)
         return uri
+    }
+
+    private fun compressFormat(format: ExportFormat, quality: Int) = when (format) {
+        ExportFormat.PNG -> Bitmap.CompressFormat.PNG to 100
+        ExportFormat.WEBP_LOSSLESS -> Bitmap.CompressFormat.WEBP_LOSSLESS to 100
+        ExportFormat.WEBP -> Bitmap.CompressFormat.WEBP_LOSSY to quality.coerceIn(0, 100)
+        ExportFormat.JPEG -> Bitmap.CompressFormat.JPEG to quality.coerceIn(0, 100)
+    }
+
+    /**
+     * Saves [bmp] to the app's cache (not the gallery) for sharing and returns a content Uri
+     * other apps can read. Earlier share files are removed.
+     */
+    fun saveForShare(ctx: Context, bmp: Bitmap, displayName: String, format: ExportFormat, quality: Int): Uri {
+        val dir = File(ctx.cacheDir, "share").apply { deleteRecursively(); mkdirs() }
+        val file = File(dir, "$displayName.${format.ext}")
+        val (cf, q) = compressFormat(format, quality)
+        file.outputStream().use { check(bmp.compress(cf, q, it)) { "Encoding as ${format.label} failed" } }
+        return FileProvider.getUriForFile(ctx, ctx.packageName + ".files", file)
     }
 }

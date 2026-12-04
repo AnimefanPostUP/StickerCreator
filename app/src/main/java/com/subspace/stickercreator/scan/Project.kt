@@ -498,6 +498,12 @@ class Project private constructor(val dir: File, manifest: ProjectManifest) : Au
             json.decodeFromString<ProjectManifest>(File(dir, MANIFEST).readText())
         }.getOrNull()
 
+        /** Gives an imported project (in [dir]) a new id; it is listed as newest. */
+        fun assignId(dir: File, id: String) {
+            val m = requireNotNull(readManifest(dir)) { "No manifest" }
+            writeManifest(dir, m.copy(id = id, createdAt = System.currentTimeMillis()))
+        }
+
         private fun writeManifest(dir: File, m: ProjectManifest) {
             val tmp = File(dir, "$MANIFEST.tmp")
             tmp.writeText(json.encodeToString(m))
@@ -539,7 +545,7 @@ class Project private constructor(val dir: File, manifest: ProjectManifest) : Au
         fun saveMask(dir: File, mask: Bitmap) = BitmapIO.savePng(mask, File(dir, MASK))
 
         fun list(projectsDir: File): List<Pair<File, ProjectManifest>> =
-            projectsDir.listFiles { f -> f.isDirectory }.orEmpty()
+            projectsDir.listFiles { f -> f.isDirectory && !f.name.startsWith(".") }.orEmpty()
                 .mapNotNull { d -> readManifest(d)?.takeIf { it.refWidth > 0 }?.let { d to it } }
                 .sortedByDescending { it.second.createdAt }
 

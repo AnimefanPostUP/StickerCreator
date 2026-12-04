@@ -724,8 +724,34 @@ fun EditorScreen(
                     vm.export(w.takeIf { it > 0 }, prefs.exportSquare, fromEditor = w == -1)
                 }) { Text("Save ${prefs.exportFormat.label}") }
             },
-            dismissButton = { TextButton(onClick = { saveDialog = false }) { Text("Cancel") } },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = { saveDialog = false }) { Text("Cancel") }
+                    // same settings, but straight to the share sheet (nothing is saved to the gallery)
+                    TextButton(onClick = {
+                        saveDialog = false
+                        val w = prefs.exportWidth
+                        vm.export(w.takeIf { it > 0 }, prefs.exportSquare, fromEditor = w == -1, share = true)
+                    }) {
+                        Icon(Icons.Filled.Share, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Share")
+                    }
+                }
+            },
         )
+    }
+
+    ui.shareRequest?.let { (uri, mime) ->
+        LaunchedEffect(uri) {
+            vm.clearShareRequest()
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            ctx.startActivity(Intent.createChooser(send, "Share sticker"))
+        }
     }
 
     if (savePresetDialog) {
