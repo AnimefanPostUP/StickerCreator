@@ -59,7 +59,6 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
-import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.layout.onSizeChanged
@@ -81,6 +80,7 @@ import com.subspace.stickercreator.ui.common.drawCompare
 import com.subspace.stickercreator.ui.common.drawPreviewBackground
 import com.subspace.stickercreator.ui.common.fitRectRotated
 import com.subspace.stickercreator.ui.common.rotateAround
+import com.subspace.stickercreator.ui.common.viewTransform
 import com.subspace.stickercreator.ui.common.fromNormalized
 import com.subspace.stickercreator.ui.common.stripePhase
 import com.subspace.stickercreator.ui.common.toNormalized
@@ -110,6 +110,9 @@ internal fun EditorCanvas(
     onPick: ((Offset) -> Unit)? = null,
     /** View rotation in degrees (clockwise): the image is shown rotated, touches are mapped back. */
     rotation: Float = 0f,
+    /** View mirroring (left-right / top-bottom, before [rotation]); touches are mapped back. */
+    flipH: Boolean = false,
+    flipV: Boolean = false,
     /**
      * Rotate mode: one finger turns the image around its center instead of using the tools;
      * reports the new angle (unwrapped, degrees) and whether the gesture ended.
@@ -150,8 +153,12 @@ internal fun EditorCanvas(
         else -> Offset(0f, area.height.toFloat())
     }
     fun display(): Rect = zoom.display(fitRectRotated(area, ui.imageW, ui.imageH, rotation))
-    // panel position -> the same spot in the unrotated image's frame (what the tools work in)
-    fun unrotate(p: Offset): Offset = rotateAround(p, display().center, -rotation)
+    // panel position -> the same spot in the unrotated, unmirrored image's frame (what the tools work in)
+    fun unrotate(p: Offset): Offset {
+        val c = display().center
+        val q = rotateAround(p, c, -rotation)
+        return Offset(if (flipH) 2 * c.x - q.x else q.x, if (flipV) 2 * c.y - q.y else q.y)
+    }
     val rotDrag = remember { RotateDrag() }
     val toPanel: (Offset) -> Offset = { p ->
         when {
@@ -254,8 +261,8 @@ internal fun EditorCanvas(
                 }
                 brushPreview?.radius?.let { r ->
                     val px = r * min(ui.imageW, ui.imageH) * (d.width / ui.imageW)
-                    // the panel's center, in the (rotated) drawing's frame
-                    val c = rotateAround(Offset(area.width / 2f, area.height / 2f), d.center, -rotation)
+                    // the panel's center, in the (rotated / mirrored) drawing's frame
+                    val c = unrotate(Offset(area.width / 2f, area.height / 2f))
                     drawCircle(modeColor.copy(alpha = 0.25f), px, c)
                     drawCircle(Color.Black.copy(alpha = 0.6f), px, c, style = Stroke(3f * density))
                     drawCircle(Color.White, px, c, style = Stroke(1.5f * density))
@@ -264,14 +271,14 @@ internal fun EditorCanvas(
             val orig = originalImage
             if (side && orig != null) {
                 clipRect(0f, 0f, area.width.toFloat(), area.height.toFloat()) {
-                    rotate(rotation, d.center) {
+                    viewTransform(rotation, flipH, flipV, d.center) {
                         drawImageIn(orig, d)
                         overlays()
                     }
                 }
                 translate(second.x, second.y) {
                     clipRect(0f, 0f, area.width.toFloat(), area.height.toFloat()) {
-                        rotate(rotation, d.center) {
+                        viewTransform(rotation, flipH, flipV, d.center) {
                             drawAfter()
                             overlays()
                         }
@@ -283,10 +290,10 @@ internal fun EditorCanvas(
                 drawLine(Color.White, a, b, 1.5f * density)
             } else {
                 if (compare == CompareMode.SPLIT && orig != null) {
-                    drawCompare(compareState, d, orig, drawAfter, rotation)
-                    rotate(rotation, d.center) { overlays() }
+                    drawCompare(compareState, d, orig, drawAfter, rotation, flipH, flipV)
+                    viewTransform(rotation, flipH, flipV, d.center) { overlays() }
                 } else {
-                    rotate(rotation, d.center) {
+                    viewTransform(rotation, flipH, flipV, d.center) {
                         drawAfter()
                         overlays()
                     }

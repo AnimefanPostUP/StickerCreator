@@ -71,13 +71,13 @@ object StickerExport {
                 System.gc()
             }
         }
-        return finish(out!!, doc.rotation, width, s.exportSquare, s)
+        return finish(out!!, doc, width, s.exportSquare, s)
     }
 
-    /** Trim, rotation, size ([width] null = as rendered; [square]) and background as set in [s]. */
-    fun finish(rendered: Bitmap, rotation: Float, width: Int?, square: Boolean, s: AppSettings): Bitmap {
+    /** Trim, rotation / flip of [doc], size ([width] null = as rendered; [square]) and background as set in [s]. */
+    fun finish(rendered: Bitmap, doc: EditorDoc, width: Int?, square: Boolean, s: AppSettings): Bitmap {
         var trimmed = trimTransparent(rendered, padding = 8)
-        if (rotation != 0f) trimmed = trimTransparent(rotateBitmap(trimmed, rotation), padding = 8)
+        if (doc.transformed) trimmed = trimTransparent(rotateBitmap(trimmed, doc.rotation, doc.flipH, doc.flipV), padding = 8)
         val sized = when {
             square -> fitSquare(trimmed, width ?: max(trimmed.width, trimmed.height))
             width == null || width == trimmed.width -> trimmed
@@ -139,11 +139,14 @@ object StickerExport {
     }
 
     /**
-     * Rotates [bmp] by [deg] degrees clockwise (bilinear) onto a transparent bitmap large enough
-     * for the whole rotated image.
+     * Mirrors [bmp] ([flipH] left-right, [flipV] top-bottom), then rotates it by [deg] degrees
+     * clockwise (bilinear) onto a transparent bitmap large enough for the whole rotated image.
      */
-    fun rotateBitmap(bmp: Bitmap, deg: Float): Bitmap {
-        val m = android.graphics.Matrix().apply { setRotate(deg) }
+    fun rotateBitmap(bmp: Bitmap, deg: Float, flipH: Boolean = false, flipV: Boolean = false): Bitmap {
+        val m = android.graphics.Matrix().apply {
+            setScale(if (flipH) -1f else 1f, if (flipV) -1f else 1f)
+            postRotate(deg)
+        }
         val r = android.graphics.RectF(0f, 0f, bmp.width.toFloat(), bmp.height.toFloat())
         m.mapRect(r)
         val w = max(1, ceil(r.width()).toInt())

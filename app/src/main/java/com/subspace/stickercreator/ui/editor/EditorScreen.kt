@@ -27,6 +27,7 @@ import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.AddAPhoto
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Rotate90DegreesCw
+import androidx.compose.material.icons.filled.Flip
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.BlurLinear
 import androidx.compose.material.icons.filled.BlurOn
@@ -99,6 +100,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -318,7 +320,7 @@ fun EditorScreen(
                     ) {
                         Icon(
                             Icons.Filled.Rotate90DegreesCw, "Rotate",
-                            tint = if (rotateOpen || ui.doc.rotation != 0f) MaterialTheme.colorScheme.primary else LocalContentColor.current,
+                            tint = if (rotateOpen || ui.doc.transformed) MaterialTheme.colorScheme.primary else LocalContentColor.current,
                         )
                     }
                     IconButton(onClick = { settingsOpen = !settingsOpen; viewSheet = null; rotateOpen = false }) {
@@ -364,6 +366,8 @@ fun EditorScreen(
                     showStepOutline = tab == EditorTab.SELECT && !cleanup,
                     brushPreview = brushPreview,
                     rotation = ui.doc.rotation,
+                    flipH = ui.doc.flipH,
+                    flipV = ui.doc.flipV,
                     onRotate = if (rotateOpen && !cleanup) { deg, final -> vm.setRotation(snapRotation(deg, prefs), final) } else null,
                     onPick = eyedrop?.let { r ->
                         { n ->
@@ -631,12 +635,12 @@ fun EditorScreen(
             header = {
                 Text("Rotate", fontSize = 16.sp, fontWeight = FontWeight.Medium)
                 Text(
-                    "  %.1f°".format(ui.doc.rotation), fontSize = 14.sp,
+                    "  %.1f°".format(ui.doc.rotation) + if (ui.doc.flipH != ui.doc.flipV) " · mirrored" else "", fontSize = 14.sp,
                     color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f),
                 )
                 TextButton(
-                    onClick = { vm.setRotation(0f, true) },
-                    enabled = ui.doc.rotation != 0f,
+                    onClick = { vm.resetTransform() },
+                    enabled = ui.doc.transformed,
                 ) {
                     Icon(Icons.Filled.RestartAlt, null, Modifier.size(18.dp))
                     Text(" Reset", fontSize = 13.sp)
@@ -785,7 +789,7 @@ private fun snapRotation(deg: Float, prefs: AppSettings): Float {
     return (deg / step).roundToInt() * step
 }
 
-/** Rotate panel: fine angle, step buttons, increment snapping, and what the rotation does. */
+/** Rotate panel: fine angle, step buttons, mirroring, increment snapping, and what the rotation does. */
 @Composable
 private fun RotatePanel(rotation: Float, vm: EditorViewModel, prefs: AppSettings) {
     CompactSlider(
@@ -802,6 +806,19 @@ private fun RotatePanel(rotation: Float, vm: EditorViewModel, prefs: AppSettings
                 contentPadding = PaddingValues(0.dp),
             ) {
                 Text((if (step > 0) "+" else "−") + "%.0f°".format(kotlin.math.abs(step)), fontSize = 12.sp, maxLines = 1)
+            }
+        }
+    }
+    // mirroring, as seen on screen: left-right / top-bottom
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        listOf(true to "Flip horizontal", false to "Flip vertical").forEach { (horizontal, label) ->
+            OutlinedButton(
+                onClick = { vm.toggleFlip(horizontal) },
+                modifier = Modifier.weight(1f).height(34.dp),
+                contentPadding = PaddingValues(horizontal = 4.dp),
+            ) {
+                Icon(Icons.Filled.Flip, null, Modifier.size(16.dp).rotate(if (horizontal) 0f else 90f))
+                Text(" $label", fontSize = 12.sp, maxLines = 1)
             }
         }
     }
@@ -828,7 +845,7 @@ private fun RotatePanel(rotation: Float, vm: EditorViewModel, prefs: AppSettings
     )
     Hint(
         "The rotation is only shown here: the photo, the cutout and all edits stay as they are, and the " +
-            "tools keep working while the image is shown rotated. Saving the PNG applies the rotation, " +
+            "tools keep working while the image is shown rotated or flipped. Saving applies the rotation and flip, " +
             "the empty corners stay transparent and the sticker is trimmed tight again.",
     )
 }

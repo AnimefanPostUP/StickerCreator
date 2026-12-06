@@ -299,7 +299,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             renderer.render(p.prepare(doc), doc.settings)
         }
         var b = trimTransparent(out, padding = 0)
-        if (state.doc.rotation != 0f) b = trimTransparent(rotateBitmap(b, state.doc.rotation), padding = 0)
+        if (state.doc.transformed) b = trimTransparent(rotateBitmap(b, state.doc.rotation, state.doc.flipH, state.doc.flipV), padding = 0)
         BitmapIO.savePng(fitSquare(b, Project.ICON_SIZE), File(dir, Project.ICON))
     }
 
@@ -319,6 +319,28 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val r = normalizeDegrees(deg)
         _ui.update { it.copy(doc = it.doc.copy(rotation = r), exportedUri = null) }
         if (final) commit()
+    }
+
+    /**
+     * Mirrors the sticker as it is shown: left-right ([horizontal]) or top-bottom, on screen.
+     * The flip is stored in the photo's own frame (before the rotation), so the angle changes
+     * sign to keep the mirror axis on screen. Display / export only, one undo step.
+     */
+    fun toggleFlip(horizontal: Boolean) {
+        _ui.update {
+            val d = it.doc
+            var f = (if (horizontal) d.copy(flipH = !d.flipH) else d.copy(flipV = !d.flipV)).copy(rotation = -d.rotation)
+            // both mirrors together are a half turn: kept as that (at most one flag set)
+            if (f.flipH && f.flipV) f = f.copy(flipH = false, flipV = false, rotation = f.rotation + 180f)
+            it.copy(doc = f.copy(rotation = normalizeDegrees(f.rotation)), exportedUri = null)
+        }
+        commit()
+    }
+
+    /** Back to no rotation and no flip (one undo step). */
+    fun resetTransform() {
+        _ui.update { it.copy(doc = it.doc.copy(rotation = 0f, flipH = false, flipV = false), exportedUri = null) }
+        commit()
     }
 
     fun updateSettings(change: (EditSettings) -> EditSettings) = setLive { it.copy(settings = change(it.settings)) }
@@ -613,9 +635,9 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 step(0.85f, "Trimming and scaling…")
                 // trimmed before rotating (a smaller bitmap to rotate), and again after it
                 var trimmed = trimTransparent(out, padding = 8)
-                if (doc.rotation != 0f) {
-                    trimmed = trimTransparent(rotateBitmap(trimmed, doc.rotation), padding = 8)
-                    Log.i(EXPORT_TAG, "rotated by ${doc.rotation}°")
+                if (doc.transformed) {
+                    trimmed = trimTransparent(rotateBitmap(trimmed, doc.rotation, doc.flipH, doc.flipV), padding = 8)
+                    Log.i(EXPORT_TAG, "rotated by ${doc.rotation}°, flipH=${doc.flipH}, flipV=${doc.flipV}")
                 }
                 Log.i(EXPORT_TAG, "trimmed ${trimmed.width}x${trimmed.height}")
                 val sized = when {

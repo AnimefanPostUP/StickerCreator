@@ -27,6 +27,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
@@ -55,12 +56,15 @@ fun DrawScope.drawCompare(
     drawAfter: DrawScope.() -> Unit,
     /** The image is drawn rotated by this (degrees, around its center); the split stays vertical. */
     rotation: Float = 0f,
+    /** Mirrored left-right / top-bottom in the image's own frame (before [rotation]). */
+    flipH: Boolean = false,
+    flipV: Boolean = false,
 ) {
     val sx = state.screenX(d, size.width)
     val dstOffset = IntOffset(d.left.toInt(), d.top.toInt())
     val dstSize = IntSize(d.width.toInt(), d.height.toInt())
-    clipRect(right = sx) { rotate(rotation, d.center) { drawImage(before, dstOffset = dstOffset, dstSize = dstSize) } }
-    clipRect(left = sx) { rotate(rotation, d.center) { drawAfter() } }
+    clipRect(right = sx) { viewTransform(rotation, flipH, flipV, d.center) { drawImage(before, dstOffset = dstOffset, dstSize = dstSize) } }
+    clipRect(left = sx) { viewTransform(rotation, flipH, flipV, d.center) { drawAfter() } }
     val dp = density
     drawLine(Color.Black.copy(alpha = 0.5f), Offset(sx, 0f), Offset(sx, size.height), 4f * dp)
     drawLine(Color.White, Offset(sx, 0f), Offset(sx, size.height), 2f * dp)
@@ -129,4 +133,14 @@ private fun CompareLabel(text: String, modifier: Modifier) {
             .background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(4.dp))
             .padding(horizontal = 6.dp, vertical = 2.dp),
     )
+}
+
+/**
+ * Draws [block] mirrored ([flipH] left-right, [flipV] top-bottom) and then rotated by [rotation]
+ * degrees clockwise, both around [pivot]: the editor's view transform (as applied on export).
+ */
+fun DrawScope.viewTransform(rotation: Float, flipH: Boolean, flipV: Boolean, pivot: Offset, block: DrawScope.() -> Unit) {
+    rotate(rotation, pivot) {
+        if (flipH || flipV) scale(if (flipH) -1f else 1f, if (flipV) -1f else 1f, pivot) { block() } else block()
+    }
 }

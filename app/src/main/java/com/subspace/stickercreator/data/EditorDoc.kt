@@ -171,7 +171,16 @@ data class EditorDoc(
      * (all edits stay in the photo's own orientation); applied to the image when it is exported.
      */
     val rotation: Float = 0f,
+    /**
+     * Mirrored left-right / top-bottom, in the photo's own frame (before [rotation]). Like the
+     * rotation only shown in the editor and applied on export.
+     */
+    val flipH: Boolean = false,
+    val flipV: Boolean = false,
 ) {
+    /** Rotated or mirrored: the exported image has to be transformed. */
+    val transformed: Boolean get() = rotation != 0f || flipH || flipV
+
     /** What is rendered: switched-off effects neutral, retouching dropped when its tab is off. */
     fun effective(): EditorDoc = copy(
         settings = settings.effective(),
