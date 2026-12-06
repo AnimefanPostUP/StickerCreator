@@ -177,6 +177,8 @@ fun EditorScreen(
     projectId: String,
     onBack: () -> Unit,
     onAddShots: (String) -> Unit,
+    /** Opens another project (one made from an element) in a new editor. */
+    onOpenProject: (String) -> Unit = {},
     vm: EditorViewModel = viewModel(),
 ) {
     val ctx = LocalContext.current
@@ -200,6 +202,9 @@ fun EditorScreen(
     val inkActive = tab == EditorTab.INK && inkPaint.active
     val retouch = remember { RetouchState() }
     val retouchActive = tab == EditorTab.RETOUCH
+    val elements = remember { ElementState() }
+    val elementsActive = tab == EditorTab.CUTOUT && elements.active
+    val elementUpTool = remember { ToolState(SelectTool.AUTO) }
     val cleanup = ui.cleanup != null
     LaunchedEffect(inkActive && inkPaint.show) { vm.setInkView(inkActive && inkPaint.show) }
     val zoom = remember { ZoomState() }
@@ -341,13 +346,15 @@ fun EditorScreen(
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 val activeTools = when {
                     cleanup -> cleanupTools
+                    elementsActive && elements.up -> elementUpTool
+                    elementsActive -> elements.tools
                     inkActive -> inkPaint.tools
                     retouchActive -> retouch.tools
                     else -> tools
                 }
                 EditorCanvas(
                     ui, zoom, activeTools,
-                    toolActive = cleanup || tab == EditorTab.SELECT || inkActive || retouchActive,
+                    toolActive = cleanup || tab == EditorTab.SELECT || inkActive || retouchActive || elementsActive,
                     background = if (prefs.backgroundOn) prefs.background else null,
                     customBackground = Color(prefs.customBackgroundArgb),
                     compare = when {
@@ -368,6 +375,12 @@ fun EditorScreen(
                     rotation = ui.doc.rotation,
                     flipH = ui.doc.flipH,
                     flipV = ui.doc.flipV,
+                    elements = if (tab == EditorTab.CUTOUT && elements.showOutlines && !cleanup) {
+                        ui.doc.elements.mapIndexedNotNull { i, e ->
+                            val sh = ui.elementShapes[e.id] ?: return@mapIndexedNotNull null
+                            ElementOverlay(sh.outline, sh.bounds, elementColor(i), e.name, e.id == elements.selected, e.rotation)
+                        }
+                    } else emptyList(),
                     onRotate = if (rotateOpen && !cleanup) { deg, final -> vm.setRotation(snapRotation(deg, prefs), final) } else null,
                     onPick = eyedrop?.let { r ->
                         { n ->
@@ -386,6 +399,11 @@ fun EditorScreen(
                     onOp = { op ->
                         when {
                             cleanup -> vm.adjustCleanup { it.copy(protect = it.protect + BrushStroke(op.points, op.radius)) }
+                            elementsActive && elements.up && op.points.size >= 2 ->
+                                vm.setElementUp(elements.selected, op.points[0], op.points[1]) { snapRotation(it, prefs) }?.let { elements.selected = it }
+                            elementsActive && op.tool == SelectTool.AUTO && op.points.size >= 2 ->
+                                vm.tapElement(elements.selected, op.mode, op.points[0], op.points[1]) { id -> id?.let { elements.selected = it } }
+                            elementsActive -> vm.addElementShape(elements.selected, op.mode, op.points)?.let { elements.selected = it }
                             inkActive -> vm.addInkOp(InkOp(op, inkPaint.mode, inkPaint.strength, inkPaint.softness))
                             retouchActive && retouch.tool == RetouchTool.EDGES ->
                                 vm.addEdgeOp(InkOp(op, retouch.edgeMode, retouch.strength, retouch.softness))
@@ -536,7 +554,7 @@ fun EditorScreen(
                         onColor = { openColor(inkColorRequest()) },
                         onEyedrop = { startEyedrop(inkColorRequest()) },
                     )
-                    EditorTab.CUTOUT -> {
+                    EditorTab.CUTOUT -> CutoutTab(ui, elements, vm, onOpenProject) {
                         Hint(
                             "Mask defaults: used by the automatic cutout and by selection steps without their own " +
                                 "sensitivity. Tone / Color / Ink settings never change the mask.",
@@ -680,13 +698,16 @@ fun EditorScreen(
             title = { Text(if (uri != null) "Saved ✓" else "Export failed") },
             text = {
                 Text(
-                    if (uri != null) "${r.width} × ${r.height} px ${r.format.label} saved to Pictures/StickerCreator."
-                    else "The sticker could not be saved: ${r.error}",
+                    when {
+                        uri == null -> "The sticker could not be saved: ${r.error}"
+                        r.count > 1 -> "${r.count} stickers (${r.format.label}, one per element) saved to Pictures/StickerCreator."
+                        else -> "${r.width} × ${r.height} px ${r.format.label} saved to Pictures/StickerCreator."
+                    },
                 )
             },
             confirmButton = { TextButton(onClick = vm::clearExportResult) { Text("OK") } },
             dismissButton = {
-                if (uri != null) {
+                if (uri != null && r.count <= 1) {
                     Row {
                         TextButton(onClick = {
                             vm.clearExportResult()
@@ -712,12 +733,21 @@ fun EditorScreen(
     }
 
     if (saveDialog) {
+        // each element on its own (only offered when there are elements with an area)
+        val elementCount = ui.doc.elements.count { ui.elementShapes[it.id]?.bounds != null }
+        var perElement by remember { mutableStateOf(false) }
+        val each = perElement && elementCount > 0
         // the choice is the app-wide default (also in the main menu's settings), kept as it is made
         AlertDialog(
             onDismissRequest = { saveDialog = false },
             title = { Text("Save sticker") },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
+                    if (elementCount > 0) {
+                        CompactToggle("Each element separately ($elementCount stickers)", perElement) { perElement = it }
+                        Hint("Every element (Cutout tab) is saved as a sticker of its own, with the same settings.")
+                        SectionDivider()
+                    }
                     ExportSettings(prefs, vm.appPrefs, heading = false, estimate = { w, sq -> vm.estimateExportPixels(ui, w, sq) })
                 }
             },
@@ -725,8 +755,8 @@ fun EditorScreen(
                 TextButton(onClick = {
                     saveDialog = false
                     val w = prefs.exportWidth
-                    vm.export(w.takeIf { it > 0 }, prefs.exportSquare, fromEditor = w == -1)
-                }) { Text("Save ${prefs.exportFormat.label}") }
+                    vm.export(w.takeIf { it > 0 }, prefs.exportSquare, fromEditor = w == -1, elements = each)
+                }) { Text(if (each) "Save $elementCount ${prefs.exportFormat.label}" else "Save ${prefs.exportFormat.label}") }
             },
             dismissButton = {
                 Row {
@@ -735,7 +765,7 @@ fun EditorScreen(
                     TextButton(onClick = {
                         saveDialog = false
                         val w = prefs.exportWidth
-                        vm.export(w.takeIf { it > 0 }, prefs.exportSquare, fromEditor = w == -1, share = true)
+                        vm.export(w.takeIf { it > 0 }, prefs.exportSquare, fromEditor = w == -1, share = true, elements = each)
                     }) {
                         Icon(Icons.Filled.Share, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
@@ -746,12 +776,16 @@ fun EditorScreen(
         )
     }
 
-    ui.shareRequest?.let { (uri, mime) ->
-        LaunchedEffect(uri) {
+    ui.shareRequest?.let { (uris, mime) ->
+        LaunchedEffect(uris) {
             vm.clearShareRequest()
-            val send = Intent(Intent.ACTION_SEND).apply {
+            val send = if (uris.size == 1) Intent(Intent.ACTION_SEND).apply {
                 type = mime
-                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_STREAM, uris[0])
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } else Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                type = mime
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             ctx.startActivity(Intent.createChooser(send, "Share sticker"))
@@ -853,6 +887,30 @@ private fun RotatePanel(rotation: Float, vm: EditorViewModel, prefs: AppSettings
 @Composable
 private fun Hint(text: String) {
     Text(text, fontSize = 10.sp, lineHeight = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+/** Cutout tab: the mask settings ([settings]), or the elements (objects that can become projects). */
+@Composable
+private fun CutoutTab(
+    ui: EditorViewModel.Ui,
+    elements: ElementState,
+    vm: EditorViewModel,
+    onOpenProject: (String) -> Unit,
+    settings: @Composable () -> Unit,
+) {
+    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().height(32.dp)) {
+        val n = ui.doc.elements.size
+        listOf("Settings", "Elements" + if (n > 0) " ($n)" else "").forEachIndexed { i, label ->
+            SegmentedButton(
+                selected = elements.active == (i == 1),
+                onClick = { elements.active = i == 1; elements.tools.stroke.clear() },
+                shape = SegmentedButtonDefaults.itemShape(i, 2),
+                icon = {},
+            ) { Text(label, maxLines = 1, fontSize = 12.sp) }
+        }
+    }
+    Spacer(Modifier.height(2.dp))
+    if (elements.active) ElementsPanel(ui, elements, vm, onOpenProject) else settings()
 }
 
 /** Ink tab: settings, or the local sensitivity paint tools. */

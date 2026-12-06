@@ -172,6 +172,28 @@ fun EditorResolutionSetting(prefs: AppSettings, app: AppPrefs) {
     )
 }
 
+/** The largest image the app keeps and saves: 4K (standard) or 8K. */
+@Composable
+fun MaxResolutionSetting(prefs: AppSettings, app: AppPrefs) {
+    Heading("Maximum resolution (photos and saving)")
+    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().height(32.dp)) {
+        AppSettings.MAX_RESOLUTIONS.forEachIndexed { i, r ->
+            SegmentedButton(
+                selected = prefs.maxResolution == r,
+                // a saving width above the limit falls back to the limit
+                onClick = { app.update { it.copy(maxResolution = r, exportWidth = if (it.exportWidth > r) r else it.exportWidth) } },
+                shape = SegmentedButtonDefaults.itemShape(i, AppSettings.MAX_RESOLUTIONS.size), icon = {},
+            ) { Text(if (r >= 8192) "8K ($r px)" else "4K ($r px)", fontSize = 11.sp, maxLines = 1) }
+        }
+    }
+    Note(
+        "4K: photos and imports are kept at up to 2200 px, burst results and saving at up to 4096 px. " +
+            "8K: photos, imports, bursts and saving all at up to 8192 px (as far as the camera / picture has " +
+            "them); adds an 8192 px saving size. Applies to new photos and imports; existing projects keep their " +
+            "size. 8K needs a lot of memory: if a save runs out, it is saved at a lower resolution.",
+    )
+}
+
 /** A rounded "tag" bubble (pill): one option of a choice, filled when selected. */
 @Composable
 fun Bubble(label: String, selected: Boolean, modifier: Modifier = Modifier, enabled: Boolean = true, onClick: () -> Unit) {
@@ -216,7 +238,7 @@ fun ExportSettings(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        for (w in AppSettings.EXPORT_WIDTHS.filter { it > 0 }) {
+        for (w in AppSettings.EXPORT_WIDTHS.filter { it > 0 && it <= prefs.maxResolution }) {
             Bubble(if (prefs.exportSquare) "$w × $w px" else "$w px", prefs.exportWidth == w) {
                 app.update { it.copy(exportWidth = w) }
             }
@@ -287,6 +309,7 @@ fun AutoPresetSetting(prefs: AppSettings, app: AppPrefs, presets: List<Preset>) 
 @Composable
 fun GeneralSettings(prefs: AppSettings, app: AppPrefs, presets: List<Preset>) {
     EditorResolutionSetting(prefs, app)
+    MaxResolutionSetting(prefs, app)
     SectionDivider()
     ExportSettings(prefs, app)
     SectionDivider()

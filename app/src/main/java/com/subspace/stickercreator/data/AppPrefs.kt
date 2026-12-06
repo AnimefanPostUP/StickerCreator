@@ -168,6 +168,11 @@ data class AppSettings(
     val colorPickerChannels: Int = 0,
     /** Long edge (px) the editor works at; higher = sharper preview, slower and more memory. */
     val editorResolution: Int = DEFAULT_EDITOR_RESOLUTION,
+    /**
+     * Largest image the app keeps and saves (long edge, px; [ResolutionLimit]): photos, imports
+     * and burst results are stored up to it, saving works up to it.
+     */
+    val maxResolution: Int = ResolutionLimit.STANDARD,
     /** Saving: sticker width (square: side) in px; 0 = original, -1 = editor resolution. */
     val exportWidth: Int = 1024,
     /** Saving: fit into a transparent square. */
@@ -202,7 +207,30 @@ data class AppSettings(
         const val MAX_PANEL_HEIGHT = 520f
         const val DEFAULT_EDITOR_RESOLUTION = 1600
         val EDITOR_RESOLUTIONS = listOf(1024, 1600, 2048, 2560, 3072)
-        val EXPORT_WIDTHS = listOf(512, 1024, 2048, 4096, 0, -1)
+        val EXPORT_WIDTHS = listOf(512, 1024, 2048, 4096, 8192, 0, -1)
+        val MAX_RESOLUTIONS = listOf(ResolutionLimit.STANDARD, ResolutionLimit.HIGH)
+    }
+}
+
+/**
+ * The resolution limits, from [AppSettings.maxResolution], for code without the settings at
+ * hand (projects, pipeline). Kept up to date by [AppPrefs].
+ */
+object ResolutionLimit {
+    const val STANDARD = 4096
+    const val HIGH = 8192
+    /** Single photos and imports at the standard limit (bursts: [STANDARD]). */
+    private const val STANDARD_PHOTO = 2200
+
+    /** Long edge of burst results and of saving. */
+    @Volatile var max: Int = STANDARD
+        private set
+
+    /** Long edge single photos and imports are kept at. */
+    val photo: Int get() = if (max > STANDARD) max else STANDARD_PHOTO
+
+    fun apply(s: AppSettings) {
+        max = s.maxResolution.coerceIn(STANDARD, HIGH)
     }
 }
 
@@ -214,6 +242,8 @@ class AppPrefs private constructor(context: Context) {
     private val _settings = MutableStateFlow(load())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
 
+    init { ResolutionLimit.apply(_settings.value) }
+
     private fun load(): AppSettings = runCatching {
         if (file.exists()) json.decodeFromString<AppSettings>(file.readText()) else AppSettings()
     }.getOrDefault(AppSettings())
@@ -221,6 +251,7 @@ class AppPrefs private constructor(context: Context) {
     @Synchronized
     fun update(change: (AppSettings) -> AppSettings) {
         _settings.update(change)
+        ResolutionLimit.apply(_settings.value)
         runCatching {
             val tmp = File(file.parentFile, file.name + ".tmp")
             tmp.writeText(json.encodeToString(_settings.value))

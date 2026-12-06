@@ -96,6 +96,8 @@ private fun AppNav() {
                 projectId = entry.arguments?.getString("id").orEmpty(),
                 onBack = { nav.popBackStack() },
                 onAddShots = { id -> nav.navigate("scan/$id?fromEditor=true") },
+                // a project made from an element: on top, back returns to this one
+                onOpenProject = { id -> nav.navigate("editor/$id") },
             )
         }
     }

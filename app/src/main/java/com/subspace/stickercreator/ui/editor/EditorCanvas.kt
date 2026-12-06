@@ -67,6 +67,10 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import com.subspace.stickercreator.data.CompareMode
 import com.subspace.stickercreator.data.PreviewBackground
 import com.subspace.stickercreator.data.SelectMode
@@ -118,6 +122,8 @@ internal fun EditorCanvas(
      * reports the new angle (unwrapped, degrees) and whether the gesture ended.
      */
     onRotate: ((deg: Float, final: Boolean) -> Unit)? = null,
+    /** Cutout tab: the elements' dotted outlines (the selected one marching). */
+    elements: List<ElementOverlay> = emptyList(),
     onOp: (SelectionOp) -> Unit,
 ) {
     var size by remember { mutableStateOf(IntSize.Zero) }
@@ -126,7 +132,11 @@ internal fun EditorCanvas(
     val compareState = remember { CompareState() }
     val density = LocalDensity.current.density
     val phase by stripePhase(background == PreviewBackground.STRIPES)
-    val antsPhase by antsPhase((showOutline && ui.outline.isNotEmpty()) || (showStepOutline && ui.stepOutline.isNotEmpty()))
+    val antsPhase by antsPhase(
+        (showOutline && ui.outline.isNotEmpty()) || (showStepOutline && ui.stepOutline.isNotEmpty()) || elements.any { it.selected },
+    )
+    val textMeasurer = rememberTextMeasurer()
+    val elementPaths = remember(elements, ui.imageW, ui.imageH) { elements.map { outlinePath(it.outline, ui.imageW, ui.imageH) } }
     val closeRadiusPx = 28f * density
     val modeColor = strokeColor ?: when (tools.mode) {
         SelectMode.NEW -> Color(0xFF2962FF)
@@ -248,6 +258,25 @@ internal fun EditorCanvas(
             val overlays: DrawScope.() -> Unit = {
                 if (showOutline) drawOutline(outlinePath, d, ui.imageW, antsPhase, Color.Black)
                 if (showStepOutline) drawOutline(stepPath, d, ui.imageW, antsPhase, modeColor)
+                elements.forEachIndexed { i, e ->
+                    val path = elementPaths.getOrNull(i) ?: return@forEachIndexed
+                    drawOutline(path, d, ui.imageW, if (e.selected) antsPhase else 0f, e.color, width = if (e.selected) 2.6f else 1.6f)
+                    val b = e.bounds ?: return@forEachIndexed
+                    e.rotation?.let { r -> drawUpArrow(d, b, r, flipH, flipV, e.color) }
+                    val label = textMeasurer.measure(
+                        e.label,
+                        TextStyle(color = Color.White, fontSize = 11.sp, fontWeight = if (e.selected) FontWeight.Bold else FontWeight.Normal),
+                    )
+                    val at = d.fromNormalized(Offset(b[0], b[1]))
+                    val pad = 3f * density
+                    val top = Offset(at.x, at.y - label.size.height - 2 * pad - 2f * density)
+                    drawRoundRect(
+                        e.color.copy(alpha = if (e.selected) 0.95f else 0.75f), top,
+                        androidx.compose.ui.geometry.Size(label.size.width + 2 * pad, label.size.height + 2 * pad),
+                        androidx.compose.ui.geometry.CornerRadius(4f * density),
+                    )
+                    drawText(label, topLeft = top + Offset(pad, pad))
+                }
                 drawToolOverlay(d, tools, modeColor, ui.imageW, ui.imageH)
                 // "+" on the last tap, while its sensitivity can be adjusted
                 val last = ui.doc.ops.lastOrNull()
@@ -374,6 +403,17 @@ private fun antsPhase(active: Boolean) =
         0f, 1f, infiniteRepeatable(tween(900, easing = LinearEasing), RepeatMode.Restart), label = "antsPhase",
     )
 
+/** One element's outline on the canvas: [bounds] left, top, right, bottom (normalized) place its [label]. */
+internal data class ElementOverlay(
+    val outline: List<FloatArray>,
+    val bounds: FloatArray?,
+    val color: Color,
+    val label: String,
+    val selected: Boolean,
+    /** Its own rotation (Up arrow), drawn as an arrow from its center; null = none. */
+    val rotation: Float? = null,
+)
+
 /** Selection outline polygons as one path in image pixels. */
 private fun outlinePath(polys: List<FloatArray>, w: Int, h: Int): Path = Path().apply {
     for (p in polys) {
@@ -385,11 +425,42 @@ private fun outlinePath(polys: List<FloatArray>, w: Int, h: Int): Path = Path().
     }
 }
 
+/**
+ * Arrow from the element's center pointing where "up" will be after its [rotation] (degrees,
+ * clockwise, applied after the mirroring): in the photo's frame, fixed length relative to the element.
+ */
+private fun DrawScope.drawUpArrow(d: Rect, b: FloatArray, rotation: Float, flipH: Boolean, flipV: Boolean, color: Color) {
+    val c = d.fromNormalized(Offset((b[0] + b[2]) / 2, (b[1] + b[3]) / 2))
+    val a = Math.toRadians((-90f - rotation).toDouble())
+    var vx = kotlin.math.cos(a).toFloat()
+    var vy = kotlin.math.sin(a).toFloat()
+    if (flipH) vx = -vx
+    if (flipV) vy = -vy
+    val ext = kotlin.math.max((b[2] - b[0]) * d.width, (b[3] - b[1]) * d.height)
+    val len = (ext * 0.4f).coerceIn(28f * density, 160f * density)
+    val tip = c + Offset(vx, vy) * len
+    val head = 12f * density
+    // the two barbs: the direction turned back by ±150°
+    fun barb(sign: Float): Offset {
+        val t = Math.toRadians(150.0 * sign)
+        val bx = (vx * kotlin.math.cos(t) - vy * kotlin.math.sin(t)).toFloat()
+        val by = (vx * kotlin.math.sin(t) + vy * kotlin.math.cos(t)).toFloat()
+        return tip + Offset(bx, by) * head
+    }
+    for ((col, w) in listOf(Color.White to 6f * density, color to 3f * density)) {
+        drawLine(col, c, tip, w, StrokeCap.Round)
+        drawLine(col, tip, barb(1f), w, StrokeCap.Round)
+        drawLine(col, tip, barb(-1f), w, StrokeCap.Round)
+    }
+    drawCircle(Color.White, 5f * density, c)
+    drawCircle(color, 3f * density, c)
+}
+
 /** Marching ants: white line with a moving black dash, constant width on screen. */
-private fun DrawScope.drawOutline(path: Path, d: Rect, imgW: Int, phase: Float, dashColor: Color) {
+private fun DrawScope.drawOutline(path: Path, d: Rect, imgW: Int, phase: Float, dashColor: Color, width: Float = 1.6f) {
     if (imgW <= 0 || path.isEmpty) return
     val sc = d.width / imgW
-    val w = 1.6f * density / sc
+    val w = width * density / sc
     val dash = 5f * density / sc
     withTransform({
         translate(d.left, d.top)

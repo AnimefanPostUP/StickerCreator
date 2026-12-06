@@ -226,13 +226,18 @@ class StickerPipeline(source: Bitmap, private val lowMemory: Boolean = false) : 
         }
 
         // 4. selection = base (auto cutout or everything) + selection operations
-        val mk = listOf(ctxKey, s.cutout, doc.ops)
+        val mk = listOf(ctxKey, s.cutout, doc.ops, doc.clip)
         if (maskKey != mk) {
-            val bin = composer.compose(globalCtx, ctxKey!!, s.cutout, doc.ops, ctxFor)
+            val composed = composer.compose(globalCtx, ctxKey!!, s.cutout, doc.ops, ctxFor)
+            // saving one element: only the part of the selection inside its loops
+            val bin = if (doc.clip.isEmpty()) composed else ElementShapes.mask(doc.clip, w, h).also { c ->
+                Core.bitwise_and(composed, c, c)
+            }
             mask?.release()
             mask = Segmentation.antiAlias(bin)
             maskBmp = LinearColor.maskToBitmap(mask!!)
             outline = contours(bin)
+            if (bin !== composed) bin.release()
             maskKey = mk
             borderKey = null
         }
@@ -367,6 +372,15 @@ class StickerPipeline(source: Bitmap, private val lowMemory: Boolean = false) : 
         return PreparedLayers(shownOut, maskOutBmp, borderBmp!!, inkOut, biasBmp, innerBmp, removed)
     }
 
+    /**
+     * The drawing under normalized [x], [y] as the Tap tool finds it (with the Cutout tab's
+     * settings of the last [prepare]): binary 8UC1, caller releases. null = not prepared yet.
+     */
+    fun tapRegion(x: Float, y: Float): Mat? {
+        val c = ctx ?: return null
+        return MaskComposer.region(c, SelectionOp(SelectTool.AUTO, com.subspace.stickercreator.data.SelectMode.ADD, listOf(x, y)))
+    }
+
     /** The selection outline as closed polygons in normalized coordinates (x,y pairs). */
     fun currentOutline(): List<FloatArray> = outline
 
@@ -431,7 +445,8 @@ class StickerPipeline(source: Bitmap, private val lowMemory: Boolean = false) : 
     companion object {
         /** Preview works on a downscaled copy; export re-runs everything at full size. */
         const val PREVIEW_MAX = 1600
-        const val EXPORT_MAX = 4096
+        /** Saving's largest long edge (setting: 4K / 8K). */
+        val EXPORT_MAX: Int get() = com.subspace.stickercreator.data.ResolutionLimit.max
         private const val MAX_OP_CONTEXTS = 4
     }
 }

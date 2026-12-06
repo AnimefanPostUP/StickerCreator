@@ -32,6 +32,10 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import com.subspace.stickercreator.data.EditorDoc
+import com.subspace.stickercreator.data.CutElement
+import com.subspace.stickercreator.data.ElementProjects
+import com.subspace.stickercreator.data.ElementShape
+import com.subspace.stickercreator.image.ElementShapes
 import com.subspace.stickercreator.data.Preset
 import com.subspace.stickercreator.data.PresetRepository
 import com.subspace.stickercreator.data.SelectMode
@@ -78,6 +82,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     data class ExportResult(
         val uri: Uri?, val width: Int, val height: Int, val error: String? = null,
         val format: ExportFormat = ExportFormat.PNG,
+        /** Stickers saved (more than one: each element on its own). */
+        val count: Int = 1,
     )
 
     data class Ui(
@@ -99,7 +105,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         /** Result of the last export, shown in a dialog until dismissed. */
         val exportResult: ExportResult? = null,
         /** A sticker rendered for sharing (content Uri + MIME), waiting for the share sheet. */
-        val shareRequest: Pair<Uri, String>? = null,
+        val shareRequest: Pair<List<Uri>, String>? = null,
         val message: String? = null,
         val canUndo: Boolean = false,
         val canRedo: Boolean = false,
@@ -114,6 +120,10 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val outline: List<FloatArray> = emptyList(),
         /** Outline of the last adjustable brush step's area, same format. */
         val stepOutline: List<FloatArray> = emptyList(),
+        /** Cutout tab, elements: each element's outline and bounds, by [CutElement.id]. */
+        val elementShapes: Map<Long, ElementShapes.Shape> = emptyMap(),
+        /** Elements whose project is being created. */
+        val creatingElements: Set<Long> = emptySet(),
     )
 
     val presets = PresetRepository(app)
@@ -175,6 +185,22 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         // the removed-area style is drawn by the shader
         viewModelScope.launch {
             appPrefs.settings.map { it.overlaysOn && it.showRemoved }.distinctUntilChanged().collect { setMaskView(it) }
+        }
+        // element outlines: worked out again for the elements that changed
+        viewModelScope.launch(Dispatchers.Default) {
+            val cache = HashMap<Long, Pair<Any, ElementShapes.Shape>>()
+            _ui.map { Triple(it.doc.elements, it.imageW, it.imageH) }.distinctUntilChanged().collectLatest { (els, w, h) ->
+                if (w <= 0 || h <= 0) return@collectLatest
+                val shapes = els.associate { e ->
+                    val key = listOf(e.shapes, w, h)
+                    val shape = cache[e.id]?.takeIf { it.first == key }?.second
+                        ?: runCatching { ElementShapes.compute(e, w, h) }.getOrElse { ElementShapes.Shape(emptyList(), null) }
+                    cache[e.id] = key to shape
+                    e.id to shape
+                }
+                cache.keys.retainAll(shapes.keys)
+                _ui.update { it.copy(elementShapes = shapes) }
+            }
         }
         viewModelScope.launch {
             appPrefs.settings.map { listOf(it.removedArgb, it.removedOpacity, it.removedPattern) }
@@ -469,6 +495,173 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         addOp(c)
     }
 
+    // ---------------- elements (Cutout tab) ----------------
+
+    /** Element changes: one undo step each; nothing to re-render (only the outlines change). */
+    private fun editElements(change: (List<CutElement>) -> List<CutElement>) {
+        _ui.update { it.copy(doc = it.doc.copy(elements = change(it.doc.elements))) }
+        commit()
+    }
+
+    /** Adds an empty element and returns its id. */
+    fun newElement(): Long {
+        val els = _ui.value.doc.elements
+        val id = max(System.currentTimeMillis(), (els.maxOfOrNull { it.id } ?: 0L) + 1)
+        val n = (els.mapNotNull { it.name.removePrefix("Element ").toIntOrNull() }.maxOrNull() ?: 0) + 1
+        editElements { it + CutElement(id, "Element $n") }
+        return id
+    }
+
+    /**
+     * Adds a lasso loop to element [id] ([mode] add or remove). No such element: an added loop
+     * starts a new one. Returns the element's id (null = nothing changed).
+     */
+    fun addElementShape(id: Long?, mode: SelectMode, points: List<Float>): Long? =
+        addElementShapes(id, mode, listOf(points))
+
+    /** As [addElementShape], several loops in one undo step. */
+    private fun addElementShapes(id: Long?, mode: SelectMode, loops: List<List<Float>>): Long? {
+        val valid = loops.filter { it.size >= 6 }
+        if (valid.isEmpty()) return null
+        val target = id?.takeIf { i -> _ui.value.doc.elements.any { it.id == i } }
+            ?: if (mode == SelectMode.SUBTRACT) return null else newElement()
+        val m = if (mode == SelectMode.SUBTRACT) SelectMode.SUBTRACT else SelectMode.ADD
+        val shapes = valid.map { ElementShape(m, it) }
+        // (a new element's own step is merged into this one: one undo step)
+        if (target != id) {
+            _ui.update { u -> u.copy(doc = u.doc.copy(elements = u.doc.elements.map { if (it.id == target) it.copy(shapes = shapes) else it })) }
+            if (hIndex >= 0) history[hIndex] = _ui.value.doc
+            historyChanged()
+        } else {
+            editElements { list -> list.map { if (it.id == target) it.copy(shapes = it.shapes + shapes) else it } }
+        }
+        return target
+    }
+
+    /**
+     * Tap tool for elements: the drawing under normalized [x], [y] (found as the Select tab's
+     * Tap tool finds it) is added to / cut from element [id] (or starts a new one); [onDone]
+     * gets the element's id.
+     */
+    fun tapElement(id: Long?, mode: SelectMode, x: Float, y: Float, onDone: (Long?) -> Unit) {
+        viewModelScope.launch(Dispatchers.Default) {
+            val loops = runCatching {
+                mutex.withLock {
+                    val p = pipeline ?: return@withLock null
+                    val region = p.tapRegion(x, y) ?: return@withLock null
+                    try {
+                        val grow = min(region.cols(), region.rows()) * 0.006
+                        ElementShapes.loops(region, grow)
+                    } finally {
+                        region.release()
+                    }
+                }
+            }.onFailure { Log.w(EXPORT_TAG, "element tap failed", it) }.getOrNull()
+            withContext(Dispatchers.Main) {
+                if (loops.isNullOrEmpty()) {
+                    _ui.update { it.copy(message = "No drawing found there") }
+                    onDone(null)
+                } else {
+                    onDone(addElementShapes(id, mode, loops))
+                }
+            }
+        }
+    }
+
+    /**
+     * Up arrow: the direction from the center of element [id] (none: the one whose center is
+     * nearest) to normalized [x], [y] becomes "up" when the element is saved on its own.
+     * [snap] rounds the angle (increment snapping). Returns the element's id.
+     */
+    fun setElementUp(id: Long?, x: Float, y: Float, snap: (Float) -> Float): Long? {
+        val u = _ui.value
+        if (u.imageW <= 0) return null
+        fun center(e: CutElement) = u.elementShapes[e.id]?.bounds?.let { b -> ((b[0] + b[2]) / 2) to ((b[1] + b[3]) / 2) }
+        val target = u.doc.elements.firstOrNull { it.id == id && center(it) != null }
+            ?: u.doc.elements.filter { center(it) != null }.minByOrNull { e ->
+                val (cx, cy) = center(e)!!
+                val dx = (cx - x) * u.imageW; val dy = (cy - y) * u.imageH
+                dx * dx + dy * dy
+            }
+        if (target == null) {
+            _ui.update { it.copy(message = "Mark an element first") }
+            return null
+        }
+        val (cx, cy) = center(target)!!
+        // in pixels (the aspect ratio matters), in the mirrored frame the rotation applies to
+        var dx = (x - cx) * u.imageW
+        var dy = (y - cy) * u.imageH
+        if (dx * dx + dy * dy < 1f) return target.id
+        if (u.doc.flipH) dx = -dx
+        if (u.doc.flipV) dy = -dy
+        // turned clockwise by r, the arrow's angle a becomes a + r: up is -90°
+        val a = Math.toDegrees(kotlin.math.atan2(dy.toDouble(), dx.toDouble())).toFloat()
+        val r = normalizeDegrees(snap(normalizeDegrees(-90f - a)))
+        editElements { list -> list.map { if (it.id == target.id) it.copy(rotation = r) else it } }
+        return target.id
+    }
+
+    /** Element [id] back to the project's rotation. */
+    fun resetElementRotation(id: Long) = editElements { list -> list.map { if (it.id == id) it.copy(rotation = null) else it } }
+
+    /** Removes every loop of element [id] (it stays in the list, empty). */
+    fun resetElement(id: Long) = editElements { list -> list.map { if (it.id == id) it.copy(shapes = emptyList()) else it } }
+
+    fun deleteElement(id: Long) = editElements { list -> list.filter { it.id != id } }
+
+    fun renameElement(id: Long, name: String) {
+        val n = name.trim().ifEmpty { return }
+        editElements { list -> list.map { if (it.id == id) it.copy(name = n) else it } }
+    }
+
+    /**
+     * Makes a project of its own from each element in [ids] (empty ones are skipped): the photo
+     * cropped to the element, with this project's settings.
+     */
+    fun createElementProjects(ids: Collection<Long>) {
+        val dir = projectDir ?: return
+        if (_ui.value.creatingElements.isNotEmpty()) return
+        val doc = _ui.value.doc
+        val list = doc.elements.filter { it.id in ids && it.shapes.any { s -> s.mode == SelectMode.ADD } }
+        if (list.isEmpty()) {
+            _ui.update { it.copy(message = "Draw a loop around the element first") }
+            return
+        }
+        _ui.update { it.copy(creatingElements = list.map { e -> e.id }.toSet()) }
+        viewModelScope.launch(Dispatchers.Default) {
+            val made = LinkedHashMap<Long, String>()
+            val result = runCatching {
+                val src = BitmapIO.decode(File(dir, Project.SOURCE), Int.MAX_VALUE)
+                for (e in list) {
+                    ElementProjects.create(getApplication(), dir, src, doc, e)?.let { made[e.id] = it }
+                    _ui.update { it.copy(creatingElements = it.creatingElements - e.id) }
+                }
+            }
+            result.onFailure { Log.e(EXPORT_TAG, "creating element projects failed", it) }
+            withContext(Dispatchers.Main) {
+                val names = list.filter { it.id in made }.map { it.name }
+                val msg = when {
+                    result.isFailure -> "Could not create the project: ${result.exceptionOrNull()?.message ?: "error"}" +
+                        if (made.isNotEmpty()) " (${made.size} created)" else ""
+                    names.size == 1 -> "Project for “${names[0]}” created"
+                    else -> "${names.size} projects created"
+                }
+                // which project each element became (saved with the document)
+                _ui.update { u ->
+                    u.copy(
+                        creatingElements = emptySet(),
+                        message = msg,
+                        doc = u.doc.copy(elements = u.doc.elements.map { e -> made[e.id]?.let { e.copy(projectId = it) } ?: e }),
+                    )
+                }
+                if (made.isNotEmpty()) commit()
+            }
+        }
+    }
+
+    /** Whether the project made from an element still exists. */
+    fun projectExists(id: String): Boolean = File(WorkFiles.projectDir(getApplication(), id), "manifest.json").exists()
+
     // ---------------- tools, colors ----------------
 
     fun saveTools(prefs: ToolPrefs) {
@@ -567,18 +760,27 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
      */
     /** [fromEditor]: at the editor's resolution, rendered from what the editor has prepared. */
     /** [share]: rendered to the cache and handed to the share sheet instead of the gallery. */
-    fun export(width: Int? = null, square: Boolean = false, fromEditor: Boolean = false, share: Boolean = false) {
+    /** [elements]: every element (with an area) saved as a sticker of its own, same settings. */
+    fun export(width: Int? = null, square: Boolean = false, fromEditor: Boolean = false, share: Boolean = false, elements: Boolean = false) {
         val dir = projectDir ?: return
         if (_ui.value.exporting) return
         _ui.update { it.copy(exporting = true, exportProgress = 0f, exportStep = "Loading full-resolution image…", exportResult = null) }
         viewModelScope.launch(Dispatchers.Default) {
-            val doc = _ui.value.doc
+            val ui0 = _ui.value
+            val doc = ui0.doc
             val prefs = appPrefs.settings.value
             val format = prefs.exportFormat
-            val workEdge = exportEdge(_ui.value, width, square)
+            // what is saved: the whole sticker, or each element on its own (name, doc, its outline)
+            val jobs: List<Triple<String?, EditorDoc, Ui>> = if (!elements) listOf(Triple(null, doc, ui0)) else {
+                doc.elements.mapNotNull { e ->
+                    val shape = ui0.elementShapes[e.id]?.takeIf { it.bounds != null } ?: return@mapNotNull null
+                    // its own rotation (Up arrow), else the project's
+                    val d = doc.copy(clip = e.shapes, rotation = e.rotation ?: doc.rotation)
+                    Triple(e.name, d, ui0.copy(doc = d, outline = shape.outline))
+                }
+            }
             val t0 = System.nanoTime()
             fun ms() = (System.nanoTime() - t0) / 1_000_000
-            fun step(p: Float, s: String) = _ui.update { it.copy(exportProgress = p, exportStep = s) }
             var size = 0 to 0
             var reduced = false
             // the preset thumbnails are not needed meanwhile: free their pipeline (rebuilt later)
@@ -588,93 +790,120 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 thumbPipeline = null
                 thumbKey = null
             }
+            val saved = ArrayList<Uri>()
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            // One pipeline for all stickers: the photo is decoded and processed (paper, colors,
+            // detail, ink, segmentation, selection, retouching) once; each element only redoes
+            // what depends on its cut (mask, border, edge fix) and the render. Worked at the
+            // resolution the most demanding sticker needs.
+            val workEdge = jobs.maxOfOrNull { exportEdge(it.third, width, square) } ?: StickerPipeline.EXPORT_MAX
+            val previewEdge = max(ui0.imageW, ui0.imageH)
+            val fromPreview = fromEditor || workEdge <= previewEdge
+            val sizes = listOf(workEdge, workEdge * 3 / 4, workEdge / 2).filter { it >= MIN_EXPORT_EDGE }.ifEmpty { listOf(workEdge) }
+            var sizeIndex = 0
+            var shared: StickerPipeline? = null
+            var gpu: GpuRenderer? = null
+            Log.i(EXPORT_TAG, "export ${dir.name}: ${jobs.size} sticker(s), width=$width, square=$square, working edge $workEdge px" +
+                if (fromPreview) " (from the preview, $previewEdge px)" else "")
             val result = runCatching {
-                Log.i(EXPORT_TAG, "export ${dir.name}, width=$width, square=$square, ops=${doc.ops.size}, ink ops=${doc.inkOps.size}")
-                fun renderAt(maxEdge: Int): Bitmap {
-                    val full = BitmapIO.decode(File(dir, Project.SOURCE), maxEdge)
-                    Log.i(EXPORT_TAG, "source ${full.width}x${full.height} (${ms()} ms), " + memInfo())
-                    step(0.1f, "Cutting out and applying edits (${full.width} × ${full.height})…")
-                    return StickerPipeline(full, lowMemory = true).use { p ->
-                        val eff = doc.effective()
-                        val layers = p.prepare(eff)
-                        Log.i(EXPORT_TAG, "layers prepared (${ms()} ms), " + memInfo())
-                        step(0.75f, "Rendering…")
-                        GpuRenderer().use { it.render(layers, eff.settings) }
+                require(jobs.isNotEmpty()) { "No element has an area yet" }
+                try {
+                jobs.forEachIndexed { index, (name, jobDoc, _) ->
+                    // progress of this sticker within all of them
+                    fun step(p: Float, s: String) = _ui.update {
+                        it.copy(
+                            exportProgress = (index + p) / jobs.size,
+                            exportStep = if (name == null) s else "$name (${index + 1} / ${jobs.size}): $s",
+                        )
                     }
-                }
-                // out of memory: try again smaller rather than failing
-                var out: Bitmap? = null
-                // the preview already has everything prepared at a resolution that is enough:
-                // render from it instead of redoing the cutout at a higher resolution
-                val previewEdge = max(_ui.value.imageW, _ui.value.imageH)
-                if (fromEditor || workEdge <= previewEdge) {
-                    step(0.5f, "Rendering from the preview…")
-                    out = mutex.withLock {
-                        val p = pipeline ?: return@withLock null
-                        val eff = doc.effective()
-                        renderer.render(p.prepare(eff), eff.settings)
+                    val eff = jobDoc.effective()
+                    var out: Bitmap? = null
+                    if (fromPreview) {
+                        // the preview already has everything prepared at a resolution that is enough
+                        step(0.5f, "Rendering from the preview…")
+                        out = mutex.withLock {
+                            val p = pipeline ?: return@withLock null
+                            renderer.render(p.prepare(eff), eff.settings)
+                        }
                     }
-                    Log.i(EXPORT_TAG, "rendered from the preview pipeline ($previewEdge px, needed $workEdge)")
-                }
-                val sizes = listOf(workEdge, workEdge * 3 / 4, workEdge / 2).filter { it >= MIN_EXPORT_EDGE }.ifEmpty { listOf(workEdge) }
-                Log.i(EXPORT_TAG, "working resolution $workEdge px (long edge)")
-                for (edge in sizes) {
-                    if (out != null) break
-                    try {
-                        out = renderAt(edge)
-                        break
-                    } catch (e: OutOfMemoryError) {
-                        Log.w(EXPORT_TAG, "out of memory at $edge px (${memInfo()}), retrying smaller", e)
-                        if (edge == sizes.last()) throw e
-                        reduced = true
-                        System.gc()
+                    // out of memory: the shared pipeline is rebuilt smaller and the sticker retried
+                    while (out == null) {
+                        try {
+                            val p = shared ?: run {
+                                val full = BitmapIO.decode(File(dir, Project.SOURCE), sizes[sizeIndex])
+                                Log.i(EXPORT_TAG, "source ${full.width}x${full.height} (${ms()} ms), " + memInfo())
+                                StickerPipeline(full, lowMemory = true)
+                            }.also { shared = it }
+                            step(0.1f, if (index == 0) "Cutting out and applying edits…" else "Cutting out…")
+                            val layers = p.prepare(eff)
+                            Log.i(EXPORT_TAG, "layers prepared (${ms()} ms), " + memInfo())
+                            step(0.75f, "Rendering…")
+                            out = (gpu ?: GpuRenderer().also { gpu = it }).render(layers, eff.settings)
+                        } catch (e: OutOfMemoryError) {
+                            Log.w(EXPORT_TAG, "out of memory at ${sizes[sizeIndex]} px (${memInfo()}), retrying smaller", e)
+                            shared?.close(); shared = null
+                            if (sizeIndex >= sizes.lastIndex) throw e
+                            sizeIndex++
+                            reduced = true
+                            System.gc()
+                        }
                     }
+                    out!!
+                    Log.i(EXPORT_TAG, "rendered ${out.width}x${out.height} (${ms()} ms)")
+                    step(0.85f, "Trimming and scaling…")
+                    // trimmed before rotating (a smaller bitmap to rotate), and again after it
+                    var trimmed = trimTransparent(out, padding = 8)
+                    if (jobDoc.transformed) {
+                        trimmed = trimTransparent(rotateBitmap(trimmed, jobDoc.rotation, jobDoc.flipH, jobDoc.flipV), padding = 8)
+                        Log.i(EXPORT_TAG, "rotated by ${jobDoc.rotation}°, flipH=${jobDoc.flipH}, flipV=${jobDoc.flipV}")
+                    }
+                    Log.i(EXPORT_TAG, "trimmed ${trimmed.width}x${trimmed.height}")
+                    val sized = when {
+                        square -> fitSquare(trimmed, width ?: max(trimmed.width, trimmed.height))
+                        width == null || width == trimmed.width -> trimmed
+                        else -> scaleTo(trimmed, width, max(1, (trimmed.height.toLong() * width / trimmed.width).toInt()))
+                    }
+                    // the preview background behind it (formats without transparency: white when off)
+                    val final = when {
+                        prefs.exportWithBackground -> withBackground(sized, prefs.background, prefs.customBackgroundArgb)
+                        !format.alpha -> withBackground(sized, PreviewBackground.WHITE, 0)
+                        else -> sized
+                    }
+                    size = final.width to final.height
+                    step(0.93f, "Saving ${format.label}…")
+                    val suffix = if (square) "_${final.width}sq" else width?.let { "_$it" } ?: ""
+                    val part = name?.let { "_" + it.replace(Regex("[^A-Za-z0-9_-]"), "_") } ?: ""
+                    val fileName = "sticker_$stamp$part$suffix"
+                    saved += if (share) BitmapIO.saveForShare(getApplication(), final, fileName, format, prefs.exportQuality)
+                    else BitmapIO.exportToGallery(getApplication(), final, fileName, format, prefs.exportQuality)
                 }
-                out!!
-                Log.i(EXPORT_TAG, "rendered ${out.width}x${out.height} (${ms()} ms)")
-                step(0.85f, "Trimming and scaling…")
-                // trimmed before rotating (a smaller bitmap to rotate), and again after it
-                var trimmed = trimTransparent(out, padding = 8)
-                if (doc.transformed) {
-                    trimmed = trimTransparent(rotateBitmap(trimmed, doc.rotation, doc.flipH, doc.flipV), padding = 8)
-                    Log.i(EXPORT_TAG, "rotated by ${doc.rotation}°, flipH=${doc.flipH}, flipV=${doc.flipV}")
+                } finally {
+                    shared?.close()
+                    gpu?.close()
                 }
-                Log.i(EXPORT_TAG, "trimmed ${trimmed.width}x${trimmed.height}")
-                val sized = when {
-                    square -> fitSquare(trimmed, width ?: max(trimmed.width, trimmed.height))
-                    width == null || width == trimmed.width -> trimmed
-                    else -> scaleTo(trimmed, width, max(1, (trimmed.height.toLong() * width / trimmed.width).toInt()))
-                }
-                // the preview background behind it (formats without transparency: white when off)
-                val final = when {
-                    prefs.exportWithBackground -> withBackground(sized, prefs.background, prefs.customBackgroundArgb)
-                    !format.alpha -> withBackground(sized, PreviewBackground.WHITE, 0)
-                    else -> sized
-                }
-                size = final.width to final.height
-                step(0.93f, "Saving ${format.label}…")
-                val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                val suffix = if (square) "_${final.width}sq" else width?.let { "_$it" } ?: ""
-                if (share) BitmapIO.saveForShare(getApplication(), final, "sticker_$stamp$suffix", format, prefs.exportQuality)
-                else BitmapIO.exportToGallery(getApplication(), final, "sticker_$stamp$suffix", format, prefs.exportQuality)
+                saved.toList()
             }
             result.onSuccess {
                 Log.i(EXPORT_TAG, "saved $it (${ms()} ms)")
                 if (reduced) _ui.update { u -> u.copy(message = "Not enough memory for full resolution: saved at a lower resolution") }
             }
                 .onFailure { Log.e(EXPORT_TAG, "export failed after ${ms()} ms", it) }
+            // the preview pipeline was prepared for single elements: back to the whole sticker
+            if (elements) requestRender()
+            val uris = result.getOrNull().orEmpty()
             _ui.update {
                 it.copy(
                     exporting = false,
                     exportProgress = 1f,
-                    exportedUri = (if (share) null else result.getOrNull()) ?: it.exportedUri,
+                    exportedUri = (if (share || uris.size != 1) null else uris[0]) ?: it.exportedUri,
                     exportedMime = if (result.isSuccess && !share) format.mime else it.exportedMime,
-                    shareRequest = if (share) result.getOrNull()?.let { u -> u to format.mime } else null,
+                    shareRequest = if (share && uris.isNotEmpty()) uris to format.mime else null,
                     // shared: only a failure is reported
                     exportResult = if (share && result.isSuccess) null else ExportResult(
-                        result.getOrNull(), size.first, size.second,
+                        uris.firstOrNull(), size.first, size.second,
                         result.exceptionOrNull()?.let { e -> e.message ?: e.javaClass.simpleName },
                         format,
+                        count = uris.size,
                     ),
                 )
             }

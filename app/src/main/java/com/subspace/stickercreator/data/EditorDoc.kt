@@ -155,6 +155,32 @@ data class RetouchOp(
     val smart: Boolean = true,
 )
 
+/**
+ * One lasso loop of a [CutElement]: [points] normalized x0,y0,x1,y1...; [mode] [SelectMode.ADD]
+ * adds the loop's area to the element, [SelectMode.SUBTRACT] cuts it away.
+ */
+@Serializable
+data class ElementShape(val mode: SelectMode, val points: List<Float>)
+
+/**
+ * An object in the photo (Cutout tab, Elements): an area marked with lasso loops, applied in
+ * order. A photo of several drawings gets one element each; every element can become a project
+ * of its own (cropped to it, with this project's settings).
+ */
+@Serializable
+data class CutElement(
+    val id: Long,
+    val name: String,
+    val shapes: List<ElementShape> = emptyList(),
+    /** The project made from it (last time), if any. */
+    val projectId: String? = null,
+    /**
+     * Its own rotation (degrees, clockwise, as [EditorDoc.rotation]) set with the Up arrow;
+     * applied when it is saved on its own or made a project. null = the project's rotation.
+     */
+    val rotation: Float? = null,
+)
+
 /** Complete, serializable editor state; the undo/redo history is a list of these. */
 @Serializable
 data class EditorDoc(
@@ -177,6 +203,13 @@ data class EditorDoc(
      */
     val flipH: Boolean = false,
     val flipV: Boolean = false,
+    /** Cutout tab: objects marked in the photo, each can become its own project. */
+    val elements: List<CutElement> = emptyList(),
+    /**
+     * Saving one element on its own: the selection is limited to these loops (as an element's
+     * area). Empty = the whole selection; only set on the copy that is exported.
+     */
+    val clip: List<ElementShape> = emptyList(),
 ) {
     /** Rotated or mirrored: the exported image has to be transformed. */
     val transformed: Boolean get() = rotation != 0f || flipH || flipV

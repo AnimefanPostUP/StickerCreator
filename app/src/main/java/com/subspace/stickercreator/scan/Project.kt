@@ -471,10 +471,10 @@ class Project private constructor(val dir: File, manifest: ProjectManifest) : Au
 
     companion object {
         /** Working resolution (long edge) of single photos, imports and glare shots. */
-        const val PROJECT_MAX = 2200
+        val PROJECT_MAX: Int get() = com.subspace.stickercreator.data.ResolutionLimit.photo
         /** Long edge of a detail burst result. */
         /** Long side of burst results; matches the editor's export size (more would be dropped there). */
-        const val BURST_MAX = 4096
+        val BURST_MAX: Int get() = com.subspace.stickercreator.data.ResolutionLimit.max
         private const val MANIFEST = "manifest.json"
         private const val DOC = "doc.json"
         private const val REFERENCE = "reference.jpg"
@@ -489,8 +489,12 @@ class Project private constructor(val dir: File, manifest: ProjectManifest) : Au
         const val MASK = "mask.png"
         private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
+        @Synchronized
         fun create(projectsDir: File): Project {
-            val id = "p_${System.currentTimeMillis()}"
+            // (several created in a row: never the same id twice)
+            var stamp = System.currentTimeMillis()
+            while (File(projectsDir, "p_$stamp").exists()) stamp++
+            val id = "p_$stamp"
             val dir = File(projectsDir, id).apply { mkdirs() }
             return Project(dir, ProjectManifest(id, System.currentTimeMillis())).also { it.writeManifest() }
         }

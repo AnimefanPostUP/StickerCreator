@@ -38,6 +38,7 @@ import com.subspace.stickercreator.ui.common.ColorRow
 import com.subspace.stickercreator.ui.common.AutoPresetSetting
 import com.subspace.stickercreator.ui.common.CompactSlider
 import com.subspace.stickercreator.ui.common.EditorResolutionSetting
+import com.subspace.stickercreator.ui.common.MaxResolutionSetting
 import com.subspace.stickercreator.ui.common.ExportSettings
 import com.subspace.stickercreator.ui.common.CompactToggle
 import com.subspace.stickercreator.ui.common.SectionDivider
@@ -75,6 +76,7 @@ internal fun SettingsPanel(
     when (prefs.settingsTab) {
         0 -> {
             EditorResolutionSetting(prefs, app)
+            MaxResolutionSetting(prefs, app)
             SectionDivider()
             Text("Background", fontSize = 12.sp, fontWeight = FontWeight.Medium)
             CompactToggle("Background on", prefs.backgroundOn) { v -> app.update { it.copy(backgroundOn = v) } }
