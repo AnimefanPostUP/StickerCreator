@@ -226,18 +226,14 @@ class StickerPipeline(source: Bitmap, private val lowMemory: Boolean = false) : 
         }
 
         // 4. selection = base (auto cutout or everything) + selection operations
-        val mk = listOf(ctxKey, s.cutout, doc.ops, doc.clip)
+        //    (saving one element: cut to it later, in [prepareClipped]; this stays the whole selection)
+        val mk = listOf(ctxKey, s.cutout, doc.ops)
         if (maskKey != mk) {
-            val composed = composer.compose(globalCtx, ctxKey!!, s.cutout, doc.ops, ctxFor)
-            // saving one element: only the part of the selection inside its loops
-            val bin = if (doc.clip.isEmpty()) composed else ElementShapes.mask(doc.clip, w, h).also { c ->
-                Core.bitwise_and(composed, c, c)
-            }
+            val bin = composer.compose(globalCtx, ctxKey!!, s.cutout, doc.ops, ctxFor)
             mask?.release()
             mask = Segmentation.antiAlias(bin)
             maskBmp = LinearColor.maskToBitmap(mask!!)
             outline = contours(bin)
-            if (bin !== composed) bin.release()
             maskKey = mk
             borderKey = null
         }
@@ -329,6 +325,12 @@ class StickerPipeline(source: Bitmap, private val lowMemory: Boolean = false) : 
             }
         }
 
+        // saving one element: the rest only around it
+        if (doc.clip.isNotEmpty() && cleanup == null) {
+            val composed = composer.compose(globalCtx, ctxKey!!, s.cutout, doc.ops, ctxFor)
+            return prepareClipped(doc, pp, composed, globalCtx, shownOut, inkOut, baseSrc, inkSrc, needsInk)
+        }
+
         // 9. edge fix: recolor / soften the pixels along the cut edge (outer and holes), or (remove
         //    mode) make them transparent
         var maskOut: Mat = mask!!
@@ -370,6 +372,77 @@ class StickerPipeline(source: Bitmap, private val lowMemory: Boolean = false) : 
             borderKey = brk
         }
         return PreparedLayers(shownOut, maskOutBmp, borderBmp!!, inkOut, biasBmp, innerBmp, removed)
+    }
+
+    /**
+     * Steps 9 and 10 (edge fix, border) for one element ([EditorDoc.clip]), only in a crop around
+     * it: the selection [composed] cut to the element's loops, everything else cut from the
+     * prepared whole-image layers. The layers are crop-sized (the render too); pixel sizes stay
+     * those of the whole image. Leaves the editor's cached mask / border / edge fix alone.
+     */
+    private fun prepareClipped(
+        doc: EditorDoc,
+        pp: com.subspace.stickercreator.data.PixelParams,
+        composed: Mat,
+        globalCtx: Segmentation.Context,
+        shown: Bitmap,
+        inkLayer: Bitmap,
+        baseSrc: Mat,
+        inkSrc: Mat,
+        needsInk: Boolean,
+    ): PreparedLayers {
+        val s = doc.settings
+        // the element's extent (its added loops), plus room for the border and the edge fix
+        var nx0 = 1f; var ny0 = 1f; var nx1 = 0f; var ny1 = 0f
+        for (sh in doc.clip) {
+            if (sh.mode == com.subspace.stickercreator.data.SelectMode.SUBTRACT) continue
+            sh.points.chunked(2).filter { it.size == 2 }.forEach { (x, y) ->
+                nx0 = min(nx0, x); nx1 = maxOf(nx1, x); ny0 = min(ny0, y); ny1 = maxOf(ny1, y)
+            }
+        }
+        if (nx1 < nx0 || ny1 < ny0) { nx0 = 0f; ny0 = 0f; nx1 = 1f; ny1 = 1f }
+        val edgePx = if (!s.edgeFix) 0f else maxOf(s.edgeOuter.width, s.edgeInnerStyle.width) * shortSide * 0.006f + shortSide * 0.01f
+        val margin = kotlin.math.ceil(pp.borderPx + pp.bridgePx + edgePx + 6f).toInt()
+        val x0 = ((nx0 * w).toInt() - margin).coerceIn(0, w - 1)
+        val y0 = ((ny0 * h).toInt() - margin).coerceIn(0, h - 1)
+        val x1 = (kotlin.math.ceil(nx1 * w.toDouble()).toInt() + margin).coerceIn(x0 + 1, w)
+        val y1 = (kotlin.math.ceil(ny1 * h.toDouble()).toInt() + margin).coerceIn(y0 + 1, h)
+        val roi = org.opencv.core.Rect(x0, y0, x1 - x0, y1 - y0)
+        fun crop(b: Bitmap) = Bitmap.createBitmap(b, roi.x, roi.y, roi.width, roi.height)
+        fun cropMat(m: Mat): Mat = m.submat(roi).let { v -> v.clone().also { v.release() } }
+
+        // selection inside the element
+        val bin = ElementShapes.mask(doc.clip, roi.width, roi.height, w, h, roi.x, roi.y)
+        val sel = composed.submat(roi)
+        Core.bitwise_and(sel, bin, bin)
+        sel.release()
+        val m = Segmentation.antiAlias(bin)
+        bin.release()
+
+        var shownOut = crop(shown)
+        var inkOut = crop(inkLayer)
+        var maskOut = m
+        if (s.edgeFix) {
+            val bias = edgeComposer.compose(globalCtx, ctxKey!!, doc.edgeOps)?.let(::cropMat)
+            val bs = cropMat(baseSrc)
+            shownOut = EdgeFix.apply(bs, m, s, bias, shortSide).let { r -> LinearColor.rgb8ToBitmap(r).also { r.release() } }
+            if (needsInk) {
+                val isrc = cropMat(inkSrc)
+                inkOut = EdgeFix.apply(isrc, m, s, bias, shortSide).let { r -> LinearColor.rgb8ToBitmap(r).also { r.release() } }
+                isrc.release()
+            }
+            if (EdgeFix.removes(s)) maskOut = EdgeFix.removeMask(bs, m, s, bias, shortSide)
+            bs.release(); bias?.release()
+        }
+        val maskBitmap = LinearColor.maskToBitmap(maskOut)
+        val twoTone = s.borderFillColorArgb != null && s.borderFillColorArgb != s.borderColorArgb
+        val b = Segmentation.border(maskOut, pp.borderPx, pp.bridgePx, s.borderFillInside)
+        val borderBitmap = LinearColor.maskToBitmap(b)
+        val inner = if (twoTone) innerFill(b, pp.borderPx) else null
+        b.release()
+        if (maskOut !== m) maskOut.release()
+        m.release()
+        return PreparedLayers(shownOut, maskBitmap, borderBitmap, inkOut, biasBmp?.let(::crop), inner, null)
     }
 
     /**

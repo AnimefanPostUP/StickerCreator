@@ -49,28 +49,59 @@ class InkBiasComposer(maxStates: Int = 8) : AutoCloseable {
             val pts = op.shape.points.chunked(2).filter { it.size == 2 }.map { Point(it[0] * ctx.w.toDouble(), it[1] * ctx.h.toDouble()) }
             MaskComposer.strokeMask(ctx.w, ctx.h, pts, max(1.0, op.shape.radius * short.toDouble()))
         } else MaskComposer.region(ctx, op.shape)
-        val f = Mat()
-        region.convertTo(f, CvType.CV_32F, 1.0 / 255.0)
-        region.release()
+        val out = cur?.clone() ?: Mat.zeros(ctx.h, ctx.w, CvType.CV_32F)
         // soft edges: a brush feathers relative to its size, shapes relative to the image
         val feather = if (refine) (if (op.shape.lines) 0.7f else 0f) else op.softness * if (op.shape.tool == SelectTool.BRUSH) op.shape.radius * short * 0.7f else short * 0.02f
-        if (feather > 0.3f) Imgproc.GaussianBlur(f, f, Size(0.0, 0.0), feather.toDouble())
-        val out = cur?.clone() ?: Mat.zeros(ctx.h, ctx.w, CvType.CV_32F)
+        // only the shape's surroundings change: worked on there (the blur dies out after 3 sigma)
+        val box = Imgproc.boundingRect(region)
+        if (box.width <= 0 || box.height <= 0) { region.release(); return out }
+        val pad = if (feather > 0.3f) kotlin.math.ceil(3.0 * feather).toInt() + 2 else 1
+        val x0 = max(0, box.x - pad); val y0 = max(0, box.y - pad)
+        val x1 = min(ctx.w, box.x + box.width + pad); val y1 = min(ctx.h, box.y + box.height + pad)
+        val roi = org.opencv.core.Rect(x0, y0, x1 - x0, y1 - y0)
+        val regionRoi = region.submat(roi)
+        val f = Mat()
+        regionRoi.convertTo(f, CvType.CV_32F, 1.0 / 255.0)
+        regionRoi.release(); region.release()
+        if (feather > 0.3f) feather(f, feather.toDouble())
+        val o = out.submat(roi)
         when (op.mode) {
-            InkMode.STRONGER -> Core.scaleAdd(f, op.strength.toDouble(), out, out)
-            InkMode.WEAKER -> Core.scaleAdd(f, -op.strength.toDouble(), out, out)
+            InkMode.STRONGER -> Core.scaleAdd(f, op.strength.toDouble(), o, o)
+            InkMode.WEAKER -> Core.scaleAdd(f, -op.strength.toDouble(), o, o)
             InkMode.RESET -> {
                 // fade back to neutral; strength 1 = fully reset under the shape
                 val keep = Mat()
                 f.convertTo(keep, -1, -op.strength.toDouble(), 1.0)
-                Core.multiply(out, keep, out)
+                Core.multiply(o, keep, o)
                 keep.release()
             }
         }
         f.release()
-        Core.min(out, Scalar(1.0), out)
-        Core.max(out, Scalar(-1.0), out)
+        Core.min(o, Scalar(1.0), o)
+        Core.max(o, Scalar(-1.0), o)
+        o.release()
         return out
+    }
+
+    /**
+     * Gaussian blur of [f] (32F, in place) with [sigma] px. Wide blurs are done on a smaller
+     * copy and scaled back up: the result is a smooth falloff either way, at a fraction of the
+     * cost (a 60 px blur at full size is very slow on large images).
+     */
+    private fun feather(f: Mat, sigma: Double) {
+        if (sigma <= 6.0) {
+            Imgproc.GaussianBlur(f, f, Size(0.0, 0.0), sigma)
+            return
+        }
+        val factor = sigma / 3.0
+        val sw = max(1, (f.cols() / factor).toInt())
+        val sh = max(1, (f.rows() / factor).toInt())
+        val small = Mat()
+        Imgproc.resize(f, small, Size(sw.toDouble(), sh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+        // what is left of the blur at the smaller size (its sigma scaled with it)
+        Imgproc.GaussianBlur(small, small, Size(0.0, 0.0), sigma * sw / f.cols())
+        Imgproc.resize(small, f, f.size(), 0.0, 0.0, Imgproc.INTER_LINEAR)
+        small.release()
     }
 
     /**

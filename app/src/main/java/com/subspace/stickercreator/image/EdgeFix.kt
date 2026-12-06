@@ -29,10 +29,11 @@ object EdgeFix {
      * @param img 8UC3 RGB colors (not changed)
      * @param mask 8UC1 anti-aliased selection
      * @param bias local strength painting (32F, -1..1, 0 = as set), or null
+     * @param short the whole image's shorter side (the widths are fractions of it; differs
+     *   from [img]'s when that is a crop)
      * @return a new 8UC3 image
      */
-    fun apply(img: Mat, mask: Mat, s: EditSettings, bias: Mat?): Mat {
-        val short = min(img.cols(), img.rows())
+    fun apply(img: Mat, mask: Mat, s: EditSettings, bias: Mat?, short: Int = min(img.cols(), img.rows())): Mat {
         val z = zones(mask)
         // processed row by row (no image-sized Java arrays: export runs at full resolution)
         val out = img.clone()
@@ -60,8 +61,7 @@ object EdgeFix {
      * Remove mode: [mask] with the chosen pixels (light / dark / all, judged on [img]) along
      * the edge faded out. @return a new 8UC1 mask
      */
-    fun removeMask(img: Mat, mask: Mat, s: EditSettings, bias: Mat?): Mat {
-        val short = min(img.cols(), img.rows())
+    fun removeMask(img: Mat, mask: Mat, s: EditSettings, bias: Mat?, short: Int = min(img.cols(), img.rows())): Mat {
         val z = zones(mask)
         val out = mask.clone()
         val hasHoles = Core.countNonZero(z.holes) > 0

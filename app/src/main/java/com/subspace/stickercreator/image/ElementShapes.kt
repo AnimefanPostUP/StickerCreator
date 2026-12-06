@@ -60,11 +60,15 @@ object ElementShapes {
 
     private fun round5(v: Float) = Math.round(v * 1e5f) / 1e5f
 
-    /** The area of [shapes] (added / cut away in order) as a binary [w] x [h] 8UC1 mask; caller releases. */
-    fun mask(shapes: List<ElementShape>, w: Int, h: Int): Mat {
+    /**
+     * The area of [shapes] (added / cut away in order) as a binary [w] x [h] 8UC1 mask; caller
+     * releases. A crop of a larger image: [fullW] x [fullH] is the whole image, ([ox], [oy]) the
+     * crop's corner in it.
+     */
+    fun mask(shapes: List<ElementShape>, w: Int, h: Int, fullW: Int = w, fullH: Int = h, ox: Int = 0, oy: Int = 0): Mat {
         val m = Mat.zeros(h, w, CvType.CV_8UC1)
         for (sh in shapes) {
-            val pts = sh.points.chunked(2).filter { it.size == 2 }.map { Point(it[0] * w.toDouble(), it[1] * h.toDouble()) }
+            val pts = sh.points.chunked(2).filter { it.size == 2 }.map { Point(it[0] * fullW.toDouble() - ox, it[1] * fullH.toDouble() - oy) }
             if (pts.size < 3) continue
             val mp = MatOfPoint(*pts.toTypedArray())
             Imgproc.fillPoly(m, listOf(mp), Scalar(if (sh.mode == SelectMode.SUBTRACT) 0.0 else 255.0))
